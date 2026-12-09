@@ -4,14 +4,14 @@
 version: 'v0.0.3'
 workflows:
     '.github/workflows/tests.yml':
-        - 'actions/cache@v3'
+        - 'actions/cache@v6'
         - 'actions/checkout@v7'
         - 'codecov/codecov-action@v7'
         - 'taiki-e/install-action@cargo-llvm-cov'
 dependencies:
-    'actions/cache@v3':
-        ref: 'v3'
-        commit: 'sha1-6f8efc29b200d32929f49075959781ed54ec270c'
+    'actions/cache@v6':
+        ref: 'v6'
+        commit: 'sha1-55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         owner_id: 44036562
         repo_id: 215566462
     'actions/checkout@v7':
