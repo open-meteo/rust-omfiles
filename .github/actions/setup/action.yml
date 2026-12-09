@@ -14,14 +14,14 @@ runs:
       run: rustup update stable
       shell: bash
     - name: Cache Cargo registry
-      uses: actions/cache@v3
+      uses: actions/cache@v6
       with:
         path: ~/.cargo/registry
         key: ${{ runner.os }}-cargo-registry-${{ inputs.cache_key_suffix }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
           ${{ runner.os }}-cargo-registry-${{ inputs.cache_key_suffix }}-
     - name: Cache Cargo build
-      uses: actions/cache@v3
+      uses: actions/cache@v6
       with:
         path: target
         key: ${{ runner.os }}-cargo-build-${{ inputs.cache_key_suffix }}-${{ hashFiles('**/Cargo.lock') }}
