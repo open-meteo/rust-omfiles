@@ -61,7 +61,9 @@ jobs:
         with:
           cache_key_suffix: "cov"
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@v2.90.18
+        with:
+          tool: cargo-llvm-cov
       - name: Generate code coverage
         run: cargo llvm-cov --all-features --workspace --ignore-filename-regex bin/ --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
