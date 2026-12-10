@@ -40,6 +40,10 @@ jobs:
           persist-credentials: false
       - name: Setup
         uses: $/.github/actions/setup
+      - name: Use Clang on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CC=clang" >> $env:GITHUB_ENV'
       - name: Build
         run: cargo build --all-features --verbose
       - name: Run tests
