@@ -661,7 +661,7 @@ dependencies = [
 [[package]]
 name = "om-file-format-sys"
 version = "0.0.0"
-source = "git+https://github.com/open-meteo/om-file-format?rev=d8855e418e2231ae8439f0c7e840fa3f93b371e3#d8855e418e2231ae8439f0c7e840fa3f93b371e3"
+source = "git+https://github.com/open-meteo/om-file-format?rev=7d16d529f2a242c6452a93a2e9b3222be5d1a36c#7d16d529f2a242c6452a93a2e9b3222be5d1a36c"
 dependencies = [
  "bindgen",
  "cc",
