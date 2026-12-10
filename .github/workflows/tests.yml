@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup component add rustfmt --toolchain stable
       - run: cargo +stable fmt --all -- --check
 
@@ -21,7 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
       - run: rustup component add clippy --toolchain stable
       - run: cargo +stable clippy --all-targets --all-features -- -D warnings
 
@@ -32,8 +36,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Setup
-        uses: ./.github/actions/setup
+        uses: $/.github/actions/setup
       - name: Build
         run: cargo build --all-features --verbose
       - name: Run tests
@@ -41,22 +47,30 @@ jobs:
 
   coverage:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Setup
-        uses: ./.github/actions/setup
+        uses: $/.github/actions/setup
         with:
           cache_key_suffix: "cov"
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@v2.90.18
+        with:
+          tool: cargo-llvm-cov
       - name: Generate code coverage
         run: cargo llvm-cov --all-features --workspace --ignore-filename-regex bin/ --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         with:
+          use_oidc: true
           files: lcov.info
           fail_ci_if_error: true
+permissions:
+  contents: read

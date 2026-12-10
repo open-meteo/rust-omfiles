@@ -14,7 +14,6 @@ use omfiles::{
 use smol_macros::test;
 use std::{
     borrow::BorrowMut,
-    f32::{self},
     fs::{self, File},
     sync::Arc,
 };
