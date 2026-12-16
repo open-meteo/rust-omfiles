@@ -1,7 +1,7 @@
 //! Reader backend implementation based on memory-mapped files.
 
 #[cfg(unix)]
-use memmap2::{Advice, UncheckedAdvice};
+use memmap2::Advice;
 use memmap2::{Mmap, MmapMut, MmapOptions};
 use std::fs::File;
 
@@ -27,62 +27,17 @@ pub struct MmapFile {
 }
 
 /// Specifies how the memory-mapped file should be accessed and whether it is mutable
-pub enum MmapType {
+enum MmapType {
     ReadOnly(Mmap),
     ReadWrite(MmapMut),
 }
 
 impl MmapType {
-    #[cfg(unix)]
-    fn advise_range(&self, advice: Advice, offset: usize, len: usize) -> std::io::Result<()> {
+    fn bytes(&self) -> &[u8] {
         match self {
-            MmapType::ReadOnly(mmap) => mmap.advise_range(advice, offset, len),
-            MmapType::ReadWrite(mmap_mut) => mmap_mut.advise_range(advice, offset, len),
+            Self::ReadOnly(map) => map,
+            Self::ReadWrite(map) => map,
         }
-    }
-
-    #[cfg(unix)]
-    fn unchecked_advise_range(
-        &self,
-        advice: UncheckedAdvice,
-        offset: usize,
-        len: usize,
-    ) -> std::io::Result<()> {
-        match self {
-            MmapType::ReadOnly(mmap) => unsafe { mmap.unchecked_advise_range(advice, offset, len) },
-            MmapType::ReadWrite(mmap_mut) => unsafe {
-                mmap_mut.unchecked_advise_range(advice, offset, len)
-            },
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            MmapType::ReadOnly(mmap) => mmap.len(),
-            MmapType::ReadWrite(mmap_mut) => mmap_mut.len(),
-        }
-    }
-}
-
-enum MAdvice {
-    WillNeed,
-    _DontNeed,
-}
-
-impl MAdvice {
-    #[cfg(unix)]
-    fn advice(&self, mmap: &MmapType, offset: usize, len: usize) -> std::io::Result<()> {
-        match self {
-            MAdvice::WillNeed => mmap.advise_range(Advice::WillNeed, offset, len),
-            MAdvice::_DontNeed => {
-                mmap.unchecked_advise_range(UncheckedAdvice::DontNeed, offset, len)
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn advice(&self, _mmap: &MmapType, _offset: usize, _len: usize) -> std::io::Result<()> {
-        Ok(()) // No-op on non-Unix systems
     }
 }
 
@@ -100,38 +55,17 @@ impl MmapFile {
         Ok(MmapFile { data, file })
     }
 
-    /// Check if the file was deleted on the file system. Linux keeps the file alive as long as some processes have it open.
     pub(crate) fn was_deleted(&self) -> bool {
-        // Try to stat the file to see if it still exists
         match self.file.metadata() {
+            #[cfg(unix)]
+            Ok(metadata) => {
+                use std::os::unix::fs::MetadataExt;
+                metadata.nlink() == 0
+            }
+            #[cfg(not(unix))]
             Ok(_) => false,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false, // Conservatively return false for other errors
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         }
-    }
-
-    /// Tell the OS to prefetch the required memory pages. Subsequent calls to read data should be faster
-    fn prefetch_data_advice(&self, offset: usize, count: usize, advice: MAdvice) {
-        let page_size = 4096;
-        let page_start = offset / page_size * page_size;
-        let page_end = (offset + count).div_ceil(page_size) * page_size;
-        let length = page_end - page_start;
-        // Note: length can be greater than data size, due to page cache alignment
-        // precondition(length <= data.count, "Prefetch read exceeds length. Length=\(length) data count=\(data.count)")
-
-        // Log any errors but continue execution
-        advice
-            .advice(&self.data, offset, length)
-            .map_err(|e| {
-                eprintln!("Failed to set memory advice: {}", e);
-            })
-            .unwrap_or(())
-    }
-}
-
-impl Drop for MmapFile {
-    fn drop(&mut self) {
-        // The Mmap type will automatically unmap the memory when it is dropped
     }
 }
 
@@ -139,20 +73,25 @@ impl OmFileReaderBackend for MmapFile {
     type Bytes<'a> = &'a [u8];
 
     fn count(&self) -> usize {
-        self.data.len()
+        self.data.bytes().len()
     }
 
     fn prefetch_data(&self, offset: usize, count: usize) {
-        self.prefetch_data_advice(offset, count, MAdvice::WillNeed);
+        if count == 0 || count > self.count().saturating_sub(offset) {
+            return;
+        }
+        // memmap2 aligns the requested range to the platform's page size.
+        #[cfg(unix)]
+        let _ = match &self.data {
+            MmapType::ReadOnly(map) => map.advise_range(Advice::WillNeed, offset, count),
+            MmapType::ReadWrite(map) => map.advise_range(Advice::WillNeed, offset, count),
+        };
     }
 
     fn get_bytes(&self, offset: u64, count: u64) -> Result<Self::Bytes<'_>, OmFilesError> {
-        let range = checked_byte_range(offset, count, self.data.len())?;
-
-        match self.data {
-            MmapType::ReadOnly(ref mmap) => Ok(&mmap[range]),
-            MmapType::ReadWrite(ref mmap_mut) => Ok(&mmap_mut[range]),
-        }
+        let bytes = self.data.bytes();
+        let range = checked_byte_range(offset, count, bytes.len())?;
+        Ok(&bytes[range])
     }
 }
 
@@ -160,11 +99,39 @@ impl OmFileReaderBackendAsync for MmapFile {
     type Bytes = Vec<u8>;
 
     fn count_async(&self) -> usize {
-        self.data.len()
+        self.data.bytes().len()
     }
 
     async fn get_bytes_async(&self, offset: u64, count: u64) -> Result<Vec<u8>, OmFilesError> {
-        let data = self.get_bytes(offset, count);
-        Ok(data?.to_vec())
+        Ok(self.get_bytes(offset, count)?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_accepts_partial_pages_and_ignores_invalid_ranges() {
+        let map =
+            MmapFile::new(File::open("Cargo.toml").unwrap(), FileAccessMode::ReadOnly).unwrap();
+        map.prefetch_data(map.count() - 1, 1);
+        map.prefetch_data(map.count(), 0);
+        map.prefetch_data(usize::MAX, 1);
+        map.prefetch_data(1, usize::MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapping_survives_unlink() -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"OM")?;
+        let map = MmapFile::new(file.reopen()?, FileAccessMode::ReadOnly)?;
+        assert!(!map.was_deleted());
+        file.close()?;
+        assert!(map.was_deleted());
+        assert_eq!(map.data.bytes(), b"OM");
+        Ok(())
     }
 }
