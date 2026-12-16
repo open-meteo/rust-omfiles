@@ -278,8 +278,9 @@ impl OmFileReader<MmapFile> {
         Self::new(Arc::new(mmap))
     }
 
-    /// Check if the file was deleted on the file system.
-    /// Linux keeps the file alive as long as some processes have it open.
+    /// On Unix, returns true once the last hard link to the mapped file is removed.
+    /// On other platforms, deletion is detected only if querying the open file
+    /// returns a not-found error.
     pub fn was_deleted(&self) -> bool {
         self.backend.was_deleted()
     }
