@@ -16,6 +16,17 @@ cargo test
 RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 ```
 
+## Benchmarks
+
+`cargo bench --bench om_benchmark` uses a generated 64 × 120 × 253 temperature
+array. To measure a single workload, pass a filter such as
+`cargo bench --bench om_benchmark -- read/map`.
+
+Set `OM_FILE` to benchmark an existing file with a three-dimensional Float32
+root array at least that large. Reads use the center of the spatial grid and
+the first 253 time steps. Writes use that window and go to memory or a
+temporary file. The input file is opened read-only.
+
 ## Reading files
 
 Assuming the file `data.om` directly contains a floating point array with 3 dimensions

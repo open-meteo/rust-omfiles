@@ -1,175 +1,117 @@
-use criterion::{Criterion, criterion_group, criterion_main};
-use ndarray::{Array, ArrayViewD};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use futures_lite::future::block_on;
+use ndarray::{Array, ArrayD};
 use omfiles::{
-    InMemoryBackend, OmCompressionType,
-    {reader::OmFileReader, writer::OmFileWriter},
+    FileAccessMode, InMemoryBackend, MmapFile, OmCompressionType, OmFilesError,
+    reader::OmFileReader,
+    reader_async::OmFileReaderAsync,
+    traits::{OmArrayVariable, OmFileWriterBackend},
+    writer::OmFileWriter,
 };
-use std::{
-    borrow::BorrowMut,
-    fs::{self, File},
-    time::{Duration, Instant},
-};
+use std::{fs::File, sync::Arc};
+use tempfile::tempfile;
 
-const DIM0_SIZE: u64 = 1024 * 1000;
-const DIM1_SIZE: u64 = 1024;
-const CHUNK0_SIZE: u64 = 20;
-const CHUNK1_SIZE: u64 = 20;
+const SHAPE: [usize; 3] = [64, 120, 253];
 
-fn write_om_file(file: &str, data: ArrayViewD<f32>) {
-    let file_handle = File::create(file).unwrap();
-    let mut file_writer = OmFileWriter::new(&file_handle, 8);
-
-    let mut writer = file_writer
-        .prepare_array::<f32>(
-            vec![DIM0_SIZE, DIM1_SIZE],
-            vec![CHUNK0_SIZE, CHUNK1_SIZE],
-            OmCompressionType::PforDelta2dInt16,
-            1.0,
-            0.0,
-        )
-        .unwrap();
-
-    writer.write_data(data, None, None).unwrap();
-    let variable_meta = writer.finalize();
-    let variable = file_writer.write_array(variable_meta, "data", &[]).unwrap();
-    file_writer.write_trailer(variable).unwrap();
+fn write(
+    backend: impl OmFileWriterBackend,
+    data: &ArrayD<f32>,
+    compression: OmCompressionType,
+) -> Result<(), OmFilesError> {
+    let mut file = OmFileWriter::new(backend, 65536);
+    let mut array = file.prepare_array::<f32>(
+        SHAPE.map(|n| n as u64).to_vec(),
+        vec![1, 12, 253],
+        compression,
+        10.0,
+        0.0,
+    )?;
+    array.write_data(data.view(), None, None)?;
+    let meta = array.finalize();
+    let root = file.write_array(meta, "temperature", &[])?;
+    file.write_trailer(root)
 }
 
-pub fn benchmark_in_memory(c: &mut Criterion) {
-    let mut group = c.benchmark_group("In-memory operations");
-    group.sample_size(10);
-
-    let data = Array::from_shape_fn((DIM0_SIZE as usize, DIM1_SIZE as usize), |(i, j)| {
-        (i * DIM1_SIZE as usize + j) as f32
+fn input() -> File {
+    if let Some(path) = std::env::var_os("OM_FILE") {
+        return File::open(path).expect("cannot open OM_FILE");
+    }
+    let data = Array::from_shape_fn(SHAPE, |(y, x, t)| {
+        let daily = (t as f32 * std::f32::consts::TAU / 24.0).sin();
+        15.0 + 6.0 * daily + x as f32 * 0.04 - y as f32 * 0.1
     })
     .into_dyn();
-
-    group.bench_function("write_in_memory", |b| {
-        b.iter_custom(|iters| {
-            let mut timer = Timer::new();
-            timer.start();
-            for _i in 0..iters {
-                let mut backend = InMemoryBackend::new(vec![]);
-                let mut file_writer = OmFileWriter::new(backend.borrow_mut(), 8);
-                let mut writer = file_writer
-                    .prepare_array::<f32>(
-                        vec![DIM0_SIZE, DIM1_SIZE],
-                        vec![CHUNK0_SIZE, CHUNK1_SIZE],
-                        OmCompressionType::FpxXor2d,
-                        0.1,
-                        0.0,
-                    )
-                    .unwrap();
-
-                writer.write_data(data.view(), None, None).unwrap();
-                let variable_meta = writer.finalize();
-                let variable = file_writer.write_array(variable_meta, "data", &[]).unwrap();
-                file_writer.write_trailer(variable).unwrap();
-            }
-            timer.stop();
-            timer.elapsed()
-        })
-    });
-
-    group.finish();
+    let file = tempfile().unwrap();
+    write(&file, &data, OmCompressionType::PforDelta2dInt16).unwrap();
+    file
 }
 
-pub fn benchmark_write(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Write OM file");
-    group.sample_size(10);
-
-    let file = "benchmark.om";
-
-    let data = Array::from_shape_fn((DIM0_SIZE as usize, DIM1_SIZE as usize), |(i, j)| {
-        (i * DIM1_SIZE as usize + j) as f32
-    })
-    .into_dyn();
-
-    group.bench_function("write_om_file", move |b| {
-        b.iter_custom(|iters| {
-            let mut timer = Timer::new();
-            for _i in 0..iters {
-                remove_file_if_exists(file);
-                timer.start();
-                write_om_file(file, data.view());
-                timer.stop();
-            }
-            timer.elapsed()
-        })
+fn benchmark(c: &mut Criterion) {
+    let backend = Arc::new(MmapFile::new(input(), FileAccessMode::ReadOnly).unwrap());
+    c.bench_function("open/mapped", |b| {
+        b.iter(|| OmFileReader::new(backend.clone()).unwrap())
     });
+    let reader = OmFileReader::new(backend.clone()).unwrap();
+    let async_reader = block_on(OmFileReaderAsync::new(backend)).unwrap();
+    let array = reader.expect_array().unwrap();
+    let dims = array.get_dimensions();
+    assert_eq!(dims.len(), 3);
+    let [height, width, time] = SHAPE.map(|n| n as u64);
+    assert!(dims[0] >= height && dims[1] >= width && dims[2] >= time);
+    let y = dims[0] / 2;
+    let x = dims[1] / 2;
+    let rows = y - height / 2..y + height / 2;
+    let cols = x - width / 2..x + width / 2;
+    let volume = [rows.clone(), cols.clone(), 0..time];
+    let data = array.read::<f32>(&volume).unwrap();
 
-    group.finish();
-}
-
-pub fn benchmark_read(c: &mut Criterion) {
-    let mut group = c.benchmark_group("Read OM file");
-
-    let file = "benchmark.om";
-    let reader = OmFileReader::from_file(file).unwrap();
-    let reader = reader.expect_array().unwrap();
-
-    let dim0_read_size = 256;
-
-    group.bench_function("read_om_file", move |b| {
-        b.iter(|| {
-            let random_x: u64 = rand::random_range(0..DIM0_SIZE - dim0_read_size);
-            let random_y: u64 = rand::random_range(0..DIM1_SIZE);
-            let values = reader
-                .read::<f32>(&[random_x..random_x + dim0_read_size, random_y..random_y + 1])
-                .expect("Could not read range");
-
-            assert_eq!(values.len(), dim0_read_size as usize);
+    for (name, ranges, max, merge) in [
+        ("point", [y..y + 1, x..x + 1, 12..13], 65536, 512),
+        ("timeseries", [y..y + 1, x..x + 1, 0..time], 65536, 512),
+        ("fragmented", [y - 8..y + 8, x - 16..x + 16, 12..13], 1, 0),
+        ("map", [rows, cols, 12..13], 65536, 512),
+        ("volume", volume, 65536, 512),
+    ] {
+        let sync = reader.expect_array_with_io_sizes(max, merge).unwrap();
+        let asynchronous = async_reader.expect_array_with_io_sizes(max, merge).unwrap();
+        let shape = ranges.each_ref().map(|r| r.end - r.start);
+        let mut output = ArrayD::<f32>::zeros(shape.map(|n| n as usize).to_vec());
+        let mut group = c.benchmark_group(format!("read/{name}"));
+        group.bench_function("allocate", |b| {
+            b.iter(|| sync.read::<f32>(&ranges).unwrap())
         });
+        group.bench_function("reuse", |b| {
+            b.iter(|| {
+                sync.read_into(&mut output, &ranges, &[0; 3], &shape)
+                    .unwrap()
+            })
+        });
+        group.bench_function("async", |b| {
+            b.iter(|| block_on(asynchronous.read::<f32>(&ranges)).unwrap())
+        });
+    }
+
+    let mut group = c.benchmark_group("write");
+    for (name, compression) in [
+        ("fpx", OmCompressionType::FpxXor2d),
+        ("pfor", OmCompressionType::PforDelta2dInt16),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let mut backend = InMemoryBackend::new(Vec::new());
+                write(&mut backend, &data, compression).unwrap();
+                backend
+            })
+        });
+    }
+    group.bench_function("pfor-file", |b| {
+        b.iter_batched_ref(
+            || tempfile().unwrap(),
+            |file| write(&*file, &data, OmCompressionType::PforDelta2dInt16).unwrap(),
+            BatchSize::PerIteration,
+        )
     });
-
-    group.finish();
 }
 
-criterion_group!(
-    benches,
-    benchmark_in_memory,
-    benchmark_write,
-    benchmark_read
-);
+criterion_group!(benches, benchmark);
 criterion_main!(benches);
-
-struct Timer {
-    start: Option<Instant>,
-    elapsed: Duration,
-}
-
-impl Timer {
-    fn new() -> Self {
-        Timer {
-            start: None,
-            elapsed: Duration::new(0, 0),
-        }
-    }
-
-    fn start(&mut self) {
-        if self.start.is_none() {
-            self.start = Some(Instant::now());
-        }
-    }
-
-    fn stop(&mut self) {
-        if let Some(start_time) = self.start {
-            self.elapsed += start_time.elapsed();
-            self.start = None;
-        }
-    }
-
-    fn elapsed(&self) -> Duration {
-        if let Some(start_time) = self.start {
-            self.elapsed + start_time.elapsed()
-        } else {
-            self.elapsed
-        }
-    }
-}
-
-fn remove_file_if_exists(file: &str) {
-    if fs::metadata(file).is_ok() {
-        fs::remove_file(file).unwrap();
-    }
-}
