@@ -2,7 +2,7 @@ use macro_rules_attribute::apply;
 use ndarray::{Array2, ArrayD};
 use omfiles::{
     FileAccessMode, MmapFile, OmCompressionType, OmDataType, OmFilesError,
-    reader::OmFileReader,
+    reader::{OmFileReader, OmFileScalar},
     reader_async::OmFileReaderAsync,
     traits::{
         OmArrayVariable, OmFileAsyncReadable, OmFileReadable, OmFileVariable, OmScalarVariable,
@@ -57,6 +57,26 @@ fn hierarchical_file() -> Result<NamedTempFile, Box<dyn std::error::Error>> {
     Ok(file)
 }
 
+fn assert_values(data: &ArrayD<f32>, shape: [usize; 2], start: usize) {
+    assert_eq!(data.shape(), shape);
+    for (index, &value) in data.iter().enumerate() {
+        assert_eq!(value, (start + index) as f32, "element {index}");
+    }
+}
+
+fn assert_attributes(
+    int32: OmFileScalar<'_, MmapFile>,
+    double: OmFileScalar<'_, MmapFile>,
+    string: OmFileScalar<'_, MmapFile>,
+) {
+    assert_eq!(int32.name(), "int32");
+    assert_eq!(int32.read_scalar::<i32>(), Some(12323154));
+    assert_eq!(double.name(), "double");
+    assert_eq!(double.read_scalar::<f64>(), Some(12323154.0));
+    assert_eq!(string.name(), "string");
+    assert_eq!(string.read_scalar::<String>().as_deref(), Some("hello"));
+}
+
 #[test]
 fn test_hierarchical_variables() -> Result<(), Box<dyn std::error::Error>> {
     let file = hierarchical_file()?;
@@ -91,62 +111,35 @@ fn test_hierarchical_variables() -> Result<(), Box<dyn std::error::Error>> {
         // Check number of children at root level
         assert_eq!(reader.number_of_children(), 5);
         let parent = reader.read::<f32>(&[0..3, 0..3])?;
-        let expected_parent = ArrayD::from_shape_vec(
-            vec![3, 3],
-            vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-        )
-        .unwrap();
-        assert_eq!(parent, expected_parent);
+        assert_values(&parent, [3, 3], 0);
 
         // Check child1 data and its subchild
         let child1 = reader.get_child_by_index(0).unwrap();
         assert_eq!(child1.name(), "child1");
         let child1_data = child1.expect_array()?.read::<f32>(&[0..2, 0..2])?;
-        let expected_child1 =
-            ArrayD::from_shape_vec(vec![2, 2], vec![10.0, 11.0, 12.0, 13.0]).unwrap();
-        assert_eq!(child1_data, expected_child1);
+        assert_values(&child1_data, [2, 2], 10);
 
         // Check child1's subchild
         assert_eq!(child1.number_of_children(), 1);
         let subchild = child1.get_child_by_index(0).unwrap();
         assert_eq!(subchild.name(), "subchild");
         let subchild_data = subchild.expect_array()?.read::<f32>(&[0..4, 0..500])?;
-        let expected_subchild = ArrayD::from_shape_vec(
-            vec![4, 500],
-            [(30..2030).map(|x| x as f32).collect::<Vec<f32>>()].concat(),
-        )
-        .unwrap();
-        assert_eq!(subchild_data, expected_subchild);
+        assert_values(&subchild_data, [4, 500], 30);
 
         // Check child2 data (no children)
         let child2 = reader.get_child_by_index(1).unwrap();
         assert_eq!(child2.name(), "child2");
         assert_eq!(child2.number_of_children(), 0);
         let child2_data = child2.expect_array()?.read::<f32>(&[0..2, 0..2])?;
-        let expected_child2 =
-            ArrayD::from_shape_vec(vec![2, 2], vec![20.0, 21.0, 22.0, 23.0]).unwrap();
-        assert_eq!(child2_data, expected_child2);
+        assert_values(&child2_data, [2, 2], 20);
 
-        // Check attributes
         let int32 = reader.get_child_by_index(2).unwrap();
-        assert_eq!(int32.name(), "int32");
-        assert_eq!(
-            int32.expect_scalar()?.read_scalar::<i32>().unwrap(),
-            12323154i32
-        );
-
         let double = reader.get_child_by_index(3).unwrap();
-        assert_eq!(double.name(), "double");
-        assert_eq!(
-            double.expect_scalar()?.read_scalar::<f64>().unwrap(),
-            12323154f64
-        );
-
         let string = reader.get_child_by_index(4).unwrap();
-        assert_eq!(string.name(), "string");
-        assert_eq!(
-            string.expect_scalar()?.read_scalar::<String>().unwrap(),
-            "hello"
+        assert_attributes(
+            int32.expect_scalar()?,
+            double.expect_scalar()?,
+            string.expect_scalar()?,
         );
     }
 
@@ -179,12 +172,7 @@ async fn test_read_async() -> Result<(), Box<dyn std::error::Error>> {
 
         // read data async tests!
         let async_data = async_reader.read::<f32>(&[0..3, 0..3]).await?;
-        let expected_parent = ArrayD::from_shape_vec(
-            vec![3, 3],
-            vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
-        )
-        .unwrap();
-        assert_eq!(async_data, expected_parent);
+        assert_values(&async_data, [3, 3], 0);
 
         let partial_async = async_reader.read::<f32>(&[1..2, 0..3]).await?;
         let partial_async = partial_async.as_slice().unwrap();
@@ -194,9 +182,7 @@ async fn test_read_async() -> Result<(), Box<dyn std::error::Error>> {
         let child1 = async_reader.get_child_by_index(0).await.unwrap();
         assert_eq!(child1.name(), "child1");
         let child1_data = child1.expect_array()?.read::<f32>(&[0..2, 0..2]).await?;
-        let expected_child1 =
-            ArrayD::from_shape_vec(vec![2, 2], vec![10.0, 11.0, 12.0, 13.0]).unwrap();
-        assert_eq!(child1_data, expected_child1);
+        assert_values(&child1_data, [2, 2], 10);
 
         // Check child1's subchild
         assert_eq!(child1.number_of_children(), 1);
@@ -206,41 +192,21 @@ async fn test_read_async() -> Result<(), Box<dyn std::error::Error>> {
             .expect_array()?
             .read::<f32>(&[0..4, 0..500])
             .await?;
-        let expected_subchild = ArrayD::from_shape_vec(
-            vec![4, 500],
-            [(30..2030).map(|x| x as f32).collect::<Vec<f32>>()].concat(),
-        )
-        .unwrap();
-        assert_eq!(subchild_data, expected_subchild);
+        assert_values(&subchild_data, [4, 500], 30);
 
         let child2 = async_reader.get_child_by_name("child2").await.unwrap();
         assert_eq!(child2.name(), "child2");
         assert_eq!(child2.number_of_children(), 0);
         let child2_data = child2.expect_array()?.read::<f32>(&[0..2, 0..2]).await?;
-        let expected_child2 =
-            ArrayD::from_shape_vec(vec![2, 2], vec![20.0, 21.0, 22.0, 23.0]).unwrap();
-        assert_eq!(child2_data, expected_child2);
+        assert_values(&child2_data, [2, 2], 20);
 
-        // Check attributes
         let int32 = async_reader.get_child_by_index(2).await.unwrap();
-        assert_eq!(int32.name(), "int32");
-        assert_eq!(
-            int32.expect_scalar()?.read_scalar::<i32>().unwrap(),
-            12323154i32
-        );
-
         let double = async_reader.get_child_by_index(3).await.unwrap();
-        assert_eq!(double.name(), "double");
-        assert_eq!(
-            double.expect_scalar()?.read_scalar::<f64>().unwrap(),
-            12323154f64
-        );
-
         let string = async_reader.get_child_by_index(4).await.unwrap();
-        assert_eq!(string.name(), "string");
-        assert_eq!(
-            string.expect_scalar()?.read_scalar::<String>().unwrap(),
-            "hello"
+        assert_attributes(
+            int32.expect_scalar()?,
+            double.expect_scalar()?,
+            string.expect_scalar()?,
         );
 
         let no_child = async_reader.get_child_by_name("no_child").await;

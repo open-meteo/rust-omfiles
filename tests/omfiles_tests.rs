@@ -251,9 +251,11 @@ fn test_write_chunks() -> Result<(), Box<dyn std::error::Error>> {
         let expected = grid();
         assert_eq!(a, expected);
 
-        // check the actual bytes of the file
-        let count = backend.count() as u64;
-        assert_eq!(count, 144);
+        let whole = write_grid(&expected)?;
+        assert_eq!(
+            backend.get_bytes(0, backend.count() as u64)?,
+            whole.get_bytes(0, whole.count() as u64)?,
+        );
     }
 
     Ok(())
@@ -390,9 +392,8 @@ fn test_write_3d() -> Result<(), Box<dyn std::error::Error>> {
         let bytes = backend.get_bytes(0, count as u64)?;
         assert_eq!(&bytes[0..3], &[79, 77, 3]);
         assert_eq!(&bytes[3..8], &[0, 3, 34, 140, 2]);
-        // difference on x86 and ARM cause by the underlying compression
-        assert!(bytes[8..12] == [2, 3, 114, 1] || bytes[8..12] == [2, 3, 114, 141]);
-        assert!(bytes[12..16] == [6, 3, 34, 0] || bytes[12..16] == [6, 3, 34, 140]);
+        assert_eq!(&bytes[8..12], &[2, 3, 114, 1]);
+        assert_eq!(&bytes[12..16], &[6, 3, 34, 0]);
 
         assert_eq!(&bytes[16..19], &[8, 194, 2]);
         assert_eq!(&bytes[19..23], &[18, 5, 226, 3]);
