@@ -1,29 +1,27 @@
-name: Shared Setup
-description: "Cache Cargo registry and build"
-
-inputs:
-  cache_key_suffix:
-    description: "Suffix to append to the cache key"
-    required: false
-    default: ""
+name: Cargo cache
+description: Share downloaded sources and keep build artifacts specific to each job and compiler.
 
 runs:
-  using: "composite"
+  using: composite
   steps:
-    - name: Install Rust
-      run: rustup update stable
-      shell: bash
-    - name: Cache Cargo registry
+    - name: Cache Cargo downloads
       uses: actions/cache@v6
       with:
-        path: ~/.cargo/registry
-        key: ${{ runner.os }}-cargo-registry-${{ inputs.cache_key_suffix }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-cargo-registry-${{ inputs.cache_key_suffix }}-
-    - name: Cache Cargo build
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Identify the build cache
+      id: build
+      shell: bash
+      run: echo "prefix=target-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-$(rustc --version)-" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Cargo build artifacts
       uses: actions/cache@v6
       with:
         path: target
-        key: ${{ runner.os }}-cargo-build-${{ inputs.cache_key_suffix }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-cargo-build-${{ inputs.cache_key_suffix }}-
+        key: ${{ steps.build.outputs.prefix }}${{ hashFiles('Cargo.lock') }}
+        restore-keys: ${{ steps.build.outputs.prefix }}
