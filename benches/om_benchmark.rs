@@ -8,23 +8,33 @@ use omfiles::{
     traits::{OmArrayVariable, OmFileWriterBackend},
     writer::OmFileWriter,
 };
-use std::{fs::File, sync::Arc};
+use std::{fs::File, ops::Range, sync::Arc};
 use tempfile::tempfile;
 
-const SHAPE: [usize; 3] = [64, 120, 253];
+const SHAPE: [u64; 3] = [64, 120, 253];
+const CHUNK_SHAPE: [u64; 3] = [1, 12, SHAPE[2]];
+const WRITE_BUFFER_BYTES: u64 = 64 * 1024;
+const SCALE_FACTOR: f32 = 10.0;
+const ADD_OFFSET: f32 = 0.0;
+
+const TIME_SLICE: Range<u64> = 12..13;
+const FRAGMENTED_SHAPE: [u64; 2] = [16, 32];
+// Maximum request size and merge threshold, in bytes.
+const DEFAULT_IO: (u64, u64) = (64 * 1024, 512);
+const FRAGMENTED_IO: (u64, u64) = (1, 0);
 
 fn write(
     backend: impl OmFileWriterBackend,
     data: &ArrayD<f32>,
     compression: OmCompressionType,
 ) -> Result<(), OmFilesError> {
-    let mut file = OmFileWriter::new(backend, 65536);
+    let mut file = OmFileWriter::new(backend, WRITE_BUFFER_BYTES);
     let mut array = file.prepare_array::<f32>(
-        SHAPE.map(|n| n as u64).to_vec(),
-        vec![1, 12, 253],
+        SHAPE.to_vec(),
+        CHUNK_SHAPE.to_vec(),
         compression,
-        10.0,
-        0.0,
+        SCALE_FACTOR,
+        ADD_OFFSET,
     )?;
     array.write_data(data.view(), None, None)?;
     let meta = array.finalize();
@@ -36,7 +46,7 @@ fn input() -> File {
     if let Some(path) = std::env::var_os("OM_FILE") {
         return File::open(path).expect("cannot open OM_FILE");
     }
-    let data = Array::from_shape_fn(SHAPE, |(y, x, t)| {
+    let data = Array::from_shape_fn(SHAPE.map(|n| n as usize), |(y, x, t)| {
         let daily = (t as f32 * std::f32::consts::TAU / 24.0).sin();
         15.0 + 6.0 * daily + x as f32 * 0.04 - y as f32 * 0.1
     })
@@ -44,6 +54,11 @@ fn input() -> File {
     let file = tempfile().unwrap();
     write(&file, &data, OmCompressionType::PforDelta2dInt16).unwrap();
     file
+}
+
+fn centered(midpoint: u64, length: u64) -> Range<u64> {
+    let start = midpoint - length / 2;
+    start..start + length
 }
 
 fn benchmark(c: &mut Criterion) {
@@ -56,21 +71,23 @@ fn benchmark(c: &mut Criterion) {
     let array = reader.expect_array().unwrap();
     let dims = array.get_dimensions();
     assert_eq!(dims.len(), 3);
-    let [height, width, time] = SHAPE.map(|n| n as u64);
+    let [height, width, time] = SHAPE;
     assert!(dims[0] >= height && dims[1] >= width && dims[2] >= time);
     let y = dims[0] / 2;
     let x = dims[1] / 2;
-    let rows = y - height / 2..y + height / 2;
-    let cols = x - width / 2..x + width / 2;
+    let rows = centered(y, height);
+    let cols = centered(x, width);
     let volume = [rows.clone(), cols.clone(), 0..time];
     let data = array.read::<f32>(&volume).unwrap();
 
-    for (name, ranges, max, merge) in [
-        ("point", [y..y + 1, x..x + 1, 12..13], 65536, 512),
-        ("timeseries", [y..y + 1, x..x + 1, 0..time], 65536, 512),
-        ("fragmented", [y - 8..y + 8, x - 16..x + 16, 12..13], 1, 0),
-        ("map", [rows, cols, 12..13], 65536, 512),
-        ("volume", volume, 65536, 512),
+    let [h, w] = FRAGMENTED_SHAPE;
+    let fragmented = [centered(y, h), centered(x, w), TIME_SLICE];
+    for (name, ranges, (max, merge)) in [
+        ("point", [y..y + 1, x..x + 1, TIME_SLICE], DEFAULT_IO),
+        ("timeseries", [y..y + 1, x..x + 1, 0..time], DEFAULT_IO),
+        ("fragmented", fragmented, FRAGMENTED_IO),
+        ("map", [rows, cols, TIME_SLICE], DEFAULT_IO),
+        ("volume", volume, DEFAULT_IO),
     ] {
         let sync = reader.expect_array_with_io_sizes(max, merge).unwrap();
         let asynchronous = async_reader.expect_array_with_io_sizes(max, merge).unwrap();
