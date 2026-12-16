@@ -1,3 +1,0 @@
-[env]
-CC_x86_64_pc_windows_msvc = "clang"
-CC_aarch64_pc_windows_msvc = "clang"

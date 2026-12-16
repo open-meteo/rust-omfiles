@@ -4,7 +4,9 @@
 [![Test](https://github.com/open-meteo/rust-omfiles/actions/workflows/tests.yml/badge.svg)](https://github.com/open-meteo/rust-omfiles/actions/workflows/tests.yml)
 [![GitHub license](https://img.shields.io/github/license/open-meteo/rust-omfiles)](https://github.com/open-meteo/rust-omfiles/blob/main/LICENSE)
 
-Rust reader and writer implementation for the `om` file format.
+Rust reader and writer for the `om` file format. The [Rust core](https://github.com/open-meteo/om-file-format-core-rs)
+handles metadata, compression and decompression. Cargo fetches the pinned
+revision automatically.
 
 The file format is documented in the [open-meteo/om-file-format](https://github.com/open-meteo/om-file-format/blob/main/README.md) repository.
 

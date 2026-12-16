@@ -170,8 +170,10 @@ async fn test_read_async() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(async_reader.get_dimensions(), &[3, 3]);
         assert_eq!(async_reader.get_chunk_dimensions(), &[2, 2]);
 
-        // read data async tests!
-        let async_data = async_reader.read::<f32>(&[0..3, 0..3]).await?;
+        fn require_send<T: Send>(future: T) -> T {
+            future
+        }
+        let async_data = require_send(async_reader.read::<f32>(&[0..3, 0..3])).await?;
         assert_values(&async_data, [3, 3], 0);
 
         let partial_async = async_reader.read::<f32>(&[1..2, 0..3]).await?;

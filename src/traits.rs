@@ -1,29 +1,24 @@
 //! All traits related to the Open-Meteo file format.
-use crate::core::data_types::OmDataType;
+use crate::OmDataType;
 use crate::errors::OmFilesError;
 use crate::reader::OmFileReader;
 use crate::reader_async::OmFileReaderAsync;
-use crate::variable::{OmOffsetSize, OmVariablePtr};
-use om_file_format_sys::om_variable_get_children;
+use crate::variable::{OmOffsetSize, Variable};
+use om_file_format_core::array::{Element, IoLimits, ReadPlan};
 #[cfg(feature = "metadata-tree")]
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::{Deref, Range};
 
-// Accessible within the crate, but downstream crates cannot name or implement it.
-// OmFileArrayDataType and OmFileScalarDataType are part of the public interface
-// and therefore need to be pub traits!
-pub(crate) mod sealed {
-    pub trait Sealed {}
+pub(crate) mod scalar_sealed {
+    pub trait ScalarSealed {}
 }
 
-/// Types supported as numeric arrays: fixed-width integers, `f32`, and `f64`.
+/// Numeric primitive types supported in OM arrays.
 ///
-/// This trait is sealed. Its implementations guarantee that the Rust element
-/// representation matches the associated OM type: no padding, drop glue, or
-/// invalid bit patterns. Typed array pointers retain the primitive's alignment.
-/// Downstream crates cannot add implementations.
-pub trait OmFileArrayDataType: sealed::Sealed {
+/// This trait is sealed: external implementations are not supported because the
+/// decoder requires an exact primitive representation and valid bit patterns.
+pub trait OmFileArrayDataType: Element {
     const DATA_TYPE_ARRAY: OmDataType;
 }
 
@@ -31,7 +26,7 @@ pub trait OmFileArrayDataType: sealed::Sealed {
 ///
 /// This trait is sealed; the crate also implements it for its internal group
 /// marker. Downstream crates cannot add implementations.
-pub trait OmFileScalarDataType: Default + sealed::Sealed {
+pub trait OmFileScalarDataType: Default + scalar_sealed::ScalarSealed {
     const DATA_TYPE_SCALAR: OmDataType;
 
     /// Decode a scalar from bytes without requiring input alignment.
@@ -46,8 +41,8 @@ pub trait OmFileScalarDataType: Default + sealed::Sealed {
 
     /// Invoke a callback with the scalar's encoded bytes.
     ///
-    /// Numeric bytes use little-endian byte order and storage aligned for the C
-    /// writer's integer loads. Strings expose UTF-8 bytes; groups expose none.
+    /// Numeric bytes are little-endian and aligned to eight bytes.
+    /// Strings expose UTF-8 bytes and groups expose none.
     fn with_raw_bytes<T, F>(&self, f: F) -> T
     where
         F: FnOnce(&[u8]) -> T;
@@ -100,8 +95,7 @@ pub trait OmFileReaderBackendAsync: Send + Sync {
 }
 
 pub(crate) trait OmFileVariableImpl {
-    fn variable(&self) -> &OmVariablePtr;
-    fn offset_size(&self) -> &OmOffsetSize;
+    fn variable(&self) -> &Variable;
 }
 
 /// Represents any variable within an OM file structure.
@@ -128,29 +122,15 @@ pub trait OmFileVariable {
 // Blanket implementation of OmFileVariable for types implementing OmFileVariableImpl
 impl<T: OmFileVariableImpl> OmFileVariable for T {
     fn data_type(&self) -> OmDataType {
-        unsafe {
-            OmDataType::try_from(
-                om_file_format_sys::om_variable_get_type(self.variable().as_ptr()) as u8,
-            )
-            .expect("Invalid data type")
-        }
+        OmDataType::from_core(self.variable().view().data_type())
     }
 
     fn name(&self) -> &str {
-        unsafe {
-            let mut length = 0u16;
-            let name =
-                om_file_format_sys::om_variable_get_name(self.variable().as_ptr(), &mut length);
-            if name.is_null() || length == 0 {
-                return "";
-            }
-            let bytes = std::slice::from_raw_parts(name as *const u8, length as usize);
-            str::from_utf8(bytes).unwrap_or_default()
-        }
+        str::from_utf8(self.variable().view().name()).unwrap_or_default()
     }
 
     fn number_of_children(&self) -> u32 {
-        unsafe { om_file_format_sys::om_variable_get_children_count(self.variable().as_ptr()) }
+        self.variable().view().child_sizes().len() as u32
     }
 }
 
@@ -161,26 +141,7 @@ pub(crate) trait OmScalarVariableImpl: OmFileVariableImpl + OmFileVariable {
             return None;
         }
 
-        let mut ptr: *mut std::os::raw::c_void = std::ptr::null_mut();
-        let mut size: u64 = 0;
-
-        let error = unsafe {
-            om_file_format_sys::om_variable_get_scalar(
-                self.variable().as_ptr(),
-                &mut ptr,
-                &mut size,
-            )
-        };
-
-        if error != om_file_format_sys::OmError_t::ERROR_OK || ptr.is_null() {
-            return None;
-        }
-
-        // Safety: ptr points to a valid memory region of 'size' bytes
-        // that contains data of the expected type
-        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size as usize) };
-
-        Some(T::from_raw_bytes(bytes))
+        self.variable().view().scalar().map(T::from_raw_bytes)
     }
 }
 
@@ -197,57 +158,62 @@ impl<T: OmScalarVariableImpl> OmScalarVariable for T {
     }
 }
 
-pub(crate) trait OmArrayVariableImpl: OmFileVariableImpl {
-    fn io_size_max(&self) -> u64;
-    fn io_size_merge(&self) -> u64;
+pub(crate) trait OmArrayVariableImpl: OmFileVariableImpl + Sized {
+    fn limits(&self) -> IoLimits;
 
-    /// Prepare common parameters for reading data
-    fn prepare_read_parameters<'a, U: OmFileArrayDataType>(
-        &'a self,
-        dim_read: &[Range<u64>],
-        into_cube_offset: &'a [u64],
-        into_cube_dimension: &'a [u64],
-    ) -> Result<crate::utils::wrapped_decoder::WrappedDecoder<'a>, OmFilesError>
-    where
-        Self: Sized,
-    {
-        if U::DATA_TYPE_ARRAY != self.data_type() {
+    fn array_view<T: OmFileArrayDataType>(
+        &self,
+    ) -> Result<om_file_format_core::format::VariableView<'_>, OmFilesError> {
+        let view = self.variable().view();
+        if T::ARRAY_TYPE != view.data_type() {
             return Err(OmFilesError::InvalidDataType);
         }
-        let n_dimensions_read = dim_read.len();
-        let n_dims = self.get_dimensions().len();
+        Ok(view)
+    }
 
-        // Validate dimension counts
-        if n_dims != n_dimensions_read
-            || n_dimensions_read != into_cube_offset.len()
-            || n_dimensions_read != into_cube_dimension.len()
+    fn contiguous_plan<T: OmFileArrayDataType>(
+        &self,
+        ranges: &[Range<u64>],
+    ) -> Result<ReadPlan, OmFilesError> {
+        if ranges.is_empty() || ranges.len() != self.get_dimensions().len() {
+            return Err(OmFilesError::MismatchingCubeDimensionLength);
+        }
+        Ok(ReadPlan::contiguous(
+            self.array_view::<T>()?,
+            ranges,
+            self.limits(),
+        )?)
+    }
+
+    fn prepare_read_parameters<U: OmFileArrayDataType>(
+        &self,
+        dim_read: &[Range<u64>],
+        into_cube_offset: &[u64],
+        into_cube_dimension: &[u64],
+    ) -> Result<ReadPlan, OmFilesError> {
+        let view = self.array_view::<U>()?;
+        let rank = dim_read.len();
+        if rank != self.get_dimensions().len()
+            || rank != into_cube_offset.len()
+            || rank != into_cube_dimension.len()
         {
             return Err(OmFilesError::MismatchingCubeDimensionLength);
         }
 
-        // Prepare read parameters
-        let read_offset: Vec<u64> = dim_read.iter().map(|r| r.start).collect();
-        let read_count: Vec<u64> = dim_read.iter().map(|r| r.end - r.start).collect();
-
-        // Initialize decoder
-        let decoder = crate::utils::wrapped_decoder::WrappedDecoder::new(
-            self.variable(),
-            read_offset,
-            read_count,
+        Ok(ReadPlan::new(
+            view,
+            dim_read,
             into_cube_offset,
             into_cube_dimension,
-            self.io_size_merge(),
-            self.io_size_max(),
-        )?;
-
-        Ok(decoder)
+            self.limits(),
+        )?)
     }
 }
 
 /// An array variable in an OmFile.
 pub trait OmArrayVariable {
     /// Returns the compression type of the variable
-    fn compression(&self) -> crate::core::compression::OmCompressionType;
+    fn compression(&self) -> crate::OmCompressionType;
     /// Returns the scale factor of the variable
     fn scale_factor(&self) -> f32;
     /// Returns the add offset of the variable
@@ -261,43 +227,28 @@ pub trait OmArrayVariable {
 // Blanket implementation of OmArrayVariable for types implementing OmArrayVariableImpl
 impl<T: OmArrayVariableImpl> OmArrayVariable for T {
     /// Returns the compression type of the variable
-    fn compression(&self) -> crate::core::compression::OmCompressionType {
-        unsafe {
-            crate::core::compression::OmCompressionType::try_from(
-                om_file_format_sys::om_variable_get_compression(self.variable().as_ptr()) as u8,
-            )
-            .expect("Invalid compression type")
-        }
+    fn compression(&self) -> crate::OmCompressionType {
+        crate::OmCompressionType::from_core(self.variable().view().compression())
     }
 
     /// Returns the scale factor of the variable
     fn scale_factor(&self) -> f32 {
-        unsafe { om_file_format_sys::om_variable_get_scale_factor(self.variable().as_ptr()) }
+        self.variable().view().scale_factor()
     }
 
     /// Returns the add offset of the variable
     fn add_offset(&self) -> f32 {
-        unsafe { om_file_format_sys::om_variable_get_add_offset(self.variable().as_ptr()) }
+        self.variable().view().add_offset()
     }
 
     /// Returns the dimensions of the variable
     fn get_dimensions(&self) -> &[u64] {
-        unsafe {
-            let count =
-                om_file_format_sys::om_variable_get_dimensions_count(self.variable().as_ptr());
-            let dims = om_file_format_sys::om_variable_get_dimensions(self.variable().as_ptr());
-            std::slice::from_raw_parts(dims, count as usize)
-        }
+        self.variable().dimensions()
     }
 
     /// Returns the chunk dimensions of the variable
     fn get_chunk_dimensions(&self) -> &[u64] {
-        unsafe {
-            let count =
-                om_file_format_sys::om_variable_get_dimensions_count(self.variable().as_ptr());
-            let chunks = om_file_format_sys::om_variable_get_chunks(self.variable().as_ptr());
-            std::slice::from_raw_parts(chunks, count as usize)
-        }
+        self.variable().chunks()
     }
 }
 
@@ -310,15 +261,7 @@ pub(crate) trait OmFileReadableImpl<Backend: OmFileReaderBackend>:
     ) -> Result<OmFileReader<Backend>, OmFilesError>;
 
     fn get_child_by_index(&self, index: u32) -> Option<OmFileReader<Backend>> {
-        let mut offset = 0u64;
-        let mut size = 0u64;
-        if !unsafe {
-            om_variable_get_children(self.variable().as_ptr(), index, 1, &mut offset, &mut size)
-        } {
-            return None;
-        }
-
-        let offset_size = OmOffsetSize::new(offset, size);
+        let offset_size = self.variable().view().child(index as usize)?;
         self.new_from_offset(offset_size).ok()
     }
 
@@ -346,7 +289,7 @@ pub(crate) trait OmFileReadableImpl<Backend: OmFileReaderBackend>:
         current_path.push(format!("/{}", name));
         // Create hierarchical key
         let path_str = current_path.join("");
-        result.insert(path_str, self.offset_size().clone());
+        result.insert(path_str, self.variable().location.clone());
 
         let num_children = self.number_of_children();
         for i in 0..num_children {
@@ -443,15 +386,7 @@ pub(crate) trait OmFileAsyncReadableImpl<Backend: OmFileReaderBackendAsync>:
     ) -> Result<OmFileReaderAsync<Backend>, OmFilesError>;
 
     async fn get_child_by_index(&self, index: u32) -> Option<OmFileReaderAsync<Backend>> {
-        let mut offset = 0u64;
-        let mut size = 0u64;
-        if !unsafe {
-            om_variable_get_children(self.variable().as_ptr(), index, 1, &mut offset, &mut size)
-        } {
-            return None;
-        }
-
-        let offset_size = OmOffsetSize::new(offset, size);
+        let offset_size = self.variable().view().child(index as usize)?;
         self.new_from_offset(offset_size).await.ok()
     }
 

@@ -1,21 +1,89 @@
 use crate::errors::OmFilesError;
-use crate::variable::OmOffsetSize;
-use om_file_format_sys::om_trailer_read;
-use std::os::raw::c_void;
+use crate::traits::OmFileArrayDataType;
+use crate::variable::{OmOffsetSize, Variable};
+use ndarray::{ArrayD, IxDyn};
+use num_traits::Zero;
+use om_file_format_core::{
+    OmError_t, OmHeaderType_t,
+    array::ReadPlan,
+    format::{self, LEGACY_HEADER_SIZE, TRAILER_SIZE},
+};
 
-/// Process trailer data to extract OmOffsetSize of root variable
-pub unsafe fn process_trailer(trailer_data: &[u8]) -> Result<OmOffsetSize, OmFilesError> {
-    let mut offset = 0u64;
-    let mut size = 0u64;
-    if unsafe {
-        !om_trailer_read(
-            trailer_data.as_ptr() as *const c_void,
-            &mut offset,
-            &mut size,
-        )
-    } {
+/// Only an unrecognized trailer permits fallback to a legacy header.
+/// A short backend response or malformed V3 root is an error.
+#[inline]
+pub(crate) fn root_location(
+    bytes: &[u8],
+    offset: u64,
+) -> Result<Option<OmOffsetSize>, OmFilesError> {
+    let trailer = checked_read_span(bytes, offset, TRAILER_SIZE as u64)?;
+    let file_size = offset + trailer.len() as u64; // Checked by checked_read_span.
+    match OmOffsetSize::from_trailer(trailer) {
+        Ok(root) => Ok(Some(root)),
+        Err(OmError_t::ERROR_NOT_AN_OM_FILE) if file_size >= LEGACY_HEADER_SIZE as u64 => Ok(None),
+        Err(_) => Err(OmFilesError::FileTooSmall),
+    }
+}
+
+pub(crate) fn legacy_variable(bytes: &[u8]) -> Result<Variable, OmFilesError> {
+    let header = checked_read_span(bytes, 0, LEGACY_HEADER_SIZE as u64)?;
+    if format::header_type(header) != OmHeaderType_t::OM_HEADER_LEGACY {
         return Err(OmFilesError::NotAnOmFile);
     }
+    Variable::new(header, 0)
+}
 
-    Ok(OmOffsetSize::new(offset, size))
+/// Restrict a backend response to the requested span before decoding.
+pub(crate) fn checked_read_span(
+    bytes: &[u8],
+    offset: u64,
+    count: u64,
+) -> Result<&[u8], OmFilesError> {
+    let invalid = || OmFilesError::InvalidBackendRead {
+        offset,
+        count,
+        size: bytes.len(),
+    };
+    offset.checked_add(count).ok_or_else(invalid)?;
+    let count = usize::try_from(count).map_err(|_| invalid())?;
+    bytes.get(..count).ok_or_else(invalid)
+}
+
+fn layout_error(message: &str) -> OmFilesError {
+    OmFilesError::DecoderError(message.into())
+}
+
+pub(crate) fn allocate_array<T: OmFileArrayDataType + Zero>(
+    plan: &ReadPlan,
+) -> Result<ArrayD<T>, OmFilesError> {
+    let mut shape = Vec::new();
+    shape
+        .try_reserve_exact(plan.output_shape().len())
+        .map_err(|_| layout_error("Unable to allocate read shape"))?;
+    for dimension in plan.output_shape() {
+        shape.push(
+            usize::try_from(dimension)
+                .map_err(|_| layout_error("Dimension exceeds addressable memory"))?,
+        );
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(plan.output_len())
+        .map_err(|_| layout_error("Unable to allocate read output"))?;
+    values.resize_with(plan.output_len(), T::zero);
+    ArrayD::from_shape_vec(IxDyn(&shape), values)
+        .map_err(|_| layout_error("Invalid read output shape"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_span_never_exceeds_response_or_request() {
+        assert!(checked_read_span(&[1, 2], 0, 3).is_err());
+        assert!(checked_read_span(&[1, 2], u64::MAX, 2).is_err());
+        assert_eq!(checked_read_span(&[1, 2, 3], 20, 2).unwrap(), &[1, 2]);
+        assert_eq!(checked_read_span(&[], 0, 0).unwrap(), &[]);
+    }
 }
