@@ -2,18 +2,13 @@ use ndarray::ArrayD;
 use omfiles::reader::OmFileReader;
 use omfiles::traits::OmFileWriterBackend;
 use omfiles::writer::OmFileWriter;
-use omfiles::{InMemoryBackend, MmapFile, OmCompressionType, OmFilesError};
-use std::borrow::BorrowMut;
-use std::fs;
+use omfiles::{InMemoryBackend, OmCompressionType, OmFilesError};
 use std::sync::Arc;
-
-mod test_utils;
-use test_utils::remove_file_if_exists;
 
 #[test]
 fn test_mismatching_cube_dimension_length() {
     let mut backend = InMemoryBackend::new(vec![]);
-    let mut writer = OmFileWriter::new(backend.borrow_mut(), 1024);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
 
     let result =
         writer.prepare_array::<i32>(vec![10, 10], vec![5], OmCompressionType::None, 1.0, 0.0);
@@ -24,7 +19,7 @@ fn test_mismatching_cube_dimension_length() {
 #[test]
 fn test_empty_dimensions_are_rejected() {
     let mut backend = InMemoryBackend::new(vec![]);
-    let mut writer = OmFileWriter::new(backend.borrow_mut(), 1024);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
 
     let result = writer.prepare_array::<i32>(vec![], vec![], OmCompressionType::None, 1.0, 0.0);
 
@@ -34,7 +29,7 @@ fn test_empty_dimensions_are_rejected() {
 #[test]
 fn test_zero_chunk_dimension_is_rejected() {
     let mut backend = InMemoryBackend::new(vec![]);
-    let mut writer = OmFileWriter::new(backend.borrow_mut(), 1024);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
 
     let result =
         writer.prepare_array::<i32>(vec![10, 10], vec![5, 0], OmCompressionType::None, 1.0, 0.0);
@@ -62,7 +57,7 @@ fn test_in_memory_backend_invalid_read() {
 #[test]
 fn test_chunk_has_wrong_number_of_elements() {
     let mut backend = InMemoryBackend::new(vec![]);
-    let mut writer = OmFileWriter::new(backend.borrow_mut(), 1024);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
 
     let mut array_writer = writer
         .prepare_array::<i32>(
@@ -83,7 +78,7 @@ fn test_chunk_has_wrong_number_of_elements() {
 #[test]
 fn test_offset_and_count_exceed_dimension() {
     let mut backend = InMemoryBackend::new(vec![]);
-    let mut writer = OmFileWriter::new(backend.borrow_mut(), 1024);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
 
     let mut array_writer = writer
         .prepare_array::<i32>(
@@ -138,25 +133,12 @@ fn test_mismatching_data_type() {
 
 #[test]
 fn test_opening_not_an_om_file() {
-    let short_file = "not_an_om_file.txt";
-    fs::write(short_file, b"This is not an OM file. ").unwrap();
-
-    // Try to open the file as an OM file
-    let result = OmFileReader::<MmapFile>::from_file(short_file);
-    assert!(matches!(result, Err(OmFilesError::FileTooSmall)));
-    remove_file_if_exists(short_file);
-
-    let longer_file = "not_an_om_file.txt";
-    fs::write(
-        longer_file,
-        b"This is not an OM file. It is longer than the previous one and could accommodate the header.",
-    )
-    .unwrap();
-
-    // Try to open the file as an OM file
-    let result = OmFileReader::<MmapFile>::from_file(longer_file);
-    assert!(matches!(result, Err(OmFilesError::NotAnOmFile)));
-    remove_file_if_exists(longer_file);
+    let open = |data: &[u8]| OmFileReader::new(Arc::new(InMemoryBackend::new(data.to_vec())));
+    assert!(matches!(
+        open(b"This is not an OM file. "),
+        Err(OmFilesError::FileTooSmall)
+    ));
+    assert!(matches!(open(&[1; 64]), Err(OmFilesError::NotAnOmFile)));
 }
 
 fn error_string<T>(result: Result<T, OmFilesError>) -> String {
