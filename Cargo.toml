@@ -34,6 +34,7 @@ criterion = "0.8"
 rand = "0.10"
 smol-macros = "0.1"
 macro_rules_attribute = "0.2"
+tempfile = { version = "3", default-features = false }
 
 [[bench]]
 name = "om_benchmark"
