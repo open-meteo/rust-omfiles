@@ -574,13 +574,19 @@ impl OmFileReaderBackendAsync for AsyncMemory {
 
 #[apply(test!)]
 async fn test_opening_legacy_file() -> Result<(), Box<dyn std::error::Error>> {
-    // A version 2 header with a single 1x1 chunk. No payload is needed for metadata.
-    let mut data = b"OM\x02\x00".to_vec();
-    data.extend(1.0f32.to_le_bytes());
-    for _ in 0..4 {
-        data.extend(1u64.to_le_bytes());
-    }
-    let backend = Arc::new(InMemoryBackend::new(data));
+    let version = 2;
+    let compression = OmCompressionType::PforDelta2dInt16;
+    let scale_factor = 10.0_f32;
+    let dimensions = [6_u64, 8];
+    let chunk_dimensions = [2_u64, 4];
+
+    // Legacy metadata lives entirely in the header.
+    let mut header = b"OM".to_vec();
+    header.extend([version, compression as u8]);
+    header.extend(scale_factor.to_le_bytes());
+    header.extend(dimensions.into_iter().flat_map(u64::to_le_bytes));
+    header.extend(chunk_dimensions.into_iter().flat_map(u64::to_le_bytes));
+    let backend = Arc::new(InMemoryBackend::new(header));
     let reader = OmFileReader::new(backend.clone())?;
     assert_eq!(reader.name(), "");
     #[cfg(feature = "metadata-tree")]
@@ -596,11 +602,11 @@ async fn test_opening_legacy_file() -> Result<(), Box<dyn std::error::Error>> {
 
     let array = async_reader.expect_array()?;
     assert_eq!(array.data_type(), OmDataType::FloatArray);
-    assert_eq!(array.get_dimensions(), &[1, 1]);
-    assert_eq!(array.get_chunk_dimensions(), &[1, 1]);
-    assert_eq!(array.compression(), OmCompressionType::PforDelta2dInt16);
+    assert_eq!(array.get_dimensions(), &dimensions);
+    assert_eq!(array.get_chunk_dimensions(), &chunk_dimensions);
+    assert_eq!(array.compression(), compression);
     assert_eq!(array.add_offset(), 0.0);
-    assert_eq!(array.scale_factor(), 1.0);
+    assert_eq!(array.scale_factor(), scale_factor);
 
     Ok(())
 }
