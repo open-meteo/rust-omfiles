@@ -10,7 +10,7 @@ workflows:
         - 'actions/cache@v6'
         - 'actions/checkout@v7'
         - 'codecov/codecov-action@v7'
-        - 'taiki-e/install-action@v2.90.18'
+        - 'taiki-e/install-action@v2.91.1'
 dependencies:
     'actions/cache@v6':
         ref: 'v6'
@@ -57,8 +57,8 @@ dependencies:
         commit: 'sha1-6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee'
         owner_id: 9919
         repo_id: 259445878
-    'taiki-e/install-action@v2.90.18':
-        ref: 'v2.90.18'
-        commit: 'sha1-ddbdb3c12fbe943b2930a6348dda5ca57d70454f'
+    'taiki-e/install-action@v2.91.1':
+        ref: 'v2.91.1'
+        commit: 'sha1-062d82859d20a0f57c83c675991076a8024f2d02'
         owner_id: 43724913
         repo_id: 442947557
