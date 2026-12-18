@@ -5,7 +5,7 @@ use omfiles::{
     FileAccessMode, InMemoryBackend, MmapFile, OmCompressionType, OmFilesError,
     reader::OmFileReader,
     reader_async::OmFileReaderAsync,
-    traits::{OmArrayVariable, OmFileWriterBackend},
+    traits::{OmArrayVariable, OmFileReadable, OmFileVariable, OmFileWriterBackend},
     writer::OmFileWriter,
 };
 use std::{fs::File, ops::Range, sync::Arc};
@@ -61,6 +61,30 @@ fn centered(midpoint: u64, length: u64) -> Range<u64> {
     start..start + length
 }
 
+fn hierarchy(c: &mut Criterion) {
+    let file = tempfile().unwrap();
+    let mut writer = OmFileWriter::new(&file, WRITE_BUFFER_BYTES);
+    let children: Vec<_> = (0..32_i32)
+        .map(|i| {
+            writer
+                .write_scalar(i, &format!("attribute_{i}"), &[])
+                .unwrap()
+        })
+        .collect();
+    let root = writer.write_none("root", &children).unwrap();
+    writer.write_trailer(root).unwrap();
+    drop(writer);
+    let reader = OmFileReader::from_file_handle(file).unwrap();
+    c.bench_function("metadata/children", |b| {
+        b.iter(|| {
+            for i in 0..reader.number_of_children() {
+                let child = reader.get_child_by_index(i).unwrap();
+                std::hint::black_box(child.name());
+            }
+        })
+    });
+}
+
 fn benchmark(c: &mut Criterion) {
     let backend = Arc::new(MmapFile::new(input(), FileAccessMode::ReadOnly).unwrap());
     c.bench_function("open/mapped", |b| {
@@ -69,6 +93,19 @@ fn benchmark(c: &mut Criterion) {
     let reader = OmFileReader::new(backend.clone()).unwrap();
     let async_reader = block_on(OmFileReaderAsync::new(backend)).unwrap();
     let array = reader.expect_array().unwrap();
+    c.bench_function("metadata/array", |b| {
+        b.iter(|| {
+            let array = std::hint::black_box(&array);
+            (
+                array.name(),
+                array.get_dimensions(),
+                array.get_chunk_dimensions(),
+                array.compression(),
+                array.scale_factor(),
+                array.add_offset(),
+            )
+        })
+    });
     let dims = array.get_dimensions();
     assert_eq!(dims.len(), 3);
     let [height, width, time] = SHAPE;
@@ -130,5 +167,5 @@ fn benchmark(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, benchmark);
+criterion_group!(benches, benchmark, hierarchy);
 criterion_main!(benches);
