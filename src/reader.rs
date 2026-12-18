@@ -25,11 +25,23 @@ use std::sync::Arc;
 /// need to be implemented and in scope.
 pub struct OmFileReader<Backend> {
     /// The backend that provides data via the get_bytes method
-    pub backend: Arc<Backend>,
+    backend: Arc<Backend>,
     /// Direct access to the C variable pointer + safety anchor
     variable: OmVariablePtr,
     /// Metadata location, can be used to re-enter the file hierarchy via the backend
     offset_size: OmOffsetSize,
+}
+
+impl<Backend> OmFileReader<Backend> {
+    /// Borrow the backend used to open this reader.
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// Consume the reader and recover its shared backend handle.
+    pub fn into_backend(self) -> Arc<Backend> {
+        self.backend
+    }
 }
 
 impl<Backend> OmFileVariableImpl for OmFileReader<Backend> {

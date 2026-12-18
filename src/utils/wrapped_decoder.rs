@@ -242,7 +242,7 @@ mod tests {
         let cube_dimensions = vec![3, 3];
         let decoder =
             array.prepare_read_parameters::<i32>(&[0..2, 0..2], &cube_offset, &cube_dimensions)?;
-        let backend = reader.backend.as_ref();
+        let backend = reader.backend();
 
         // Move the decoder while its borrowed metadata and cube parameters
         // remain on this thread. Read parameters are owned by the decoder.
