@@ -14,23 +14,17 @@ pub(crate) mod backends {
     pub mod memory;
     pub mod mmapfile;
 }
-mod core {
-    pub mod c_defaults;
-    pub mod compression;
-    pub mod data_types;
-}
+mod types;
 pub(crate) mod utils {
     pub mod buffered_writer;
     pub mod byte_range;
     pub mod reader_utils;
-    pub mod wrapped_decoder;
 }
 mod errors;
 
 pub use backends::memory::InMemoryBackend;
 pub use backends::mmapfile::{FileAccessMode, MmapFile};
-pub use core::compression::OmCompressionType;
-pub use core::data_types::OmDataType;
+pub use types::{OmCompressionType, OmDataType};
 pub use variable::OmOffsetSize;
 
 pub use errors::OmFilesError;

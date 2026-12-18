@@ -168,3 +168,57 @@ fn write_i32_om_file<Backend: OmFileWriterBackend>(backend: Backend) -> Result<(
     writer.write_trailer(variable).unwrap();
     Ok(())
 }
+
+#[macro_rules_attribute::apply(smol_macros::test)]
+async fn cancelling_a_read_releases_the_shared_permit() -> Result<(), OmFilesError> {
+    use omfiles::reader_async::OmFileReaderAsync;
+    use omfiles::traits::{OmFileReaderBackend, OmFileReaderBackendAsync};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
+
+    struct Backend {
+        file: InMemoryBackend,
+        stall_after: AtomicUsize,
+    }
+
+    impl OmFileReaderBackendAsync for Backend {
+        type Bytes = Vec<u8>;
+
+        fn count_async(&self) -> usize {
+            self.file.count()
+        }
+
+        async fn get_bytes_async(
+            &self,
+            offset: u64,
+            count: u64,
+        ) -> Result<Self::Bytes, OmFilesError> {
+            if self.stall_after.fetch_sub(1, Ordering::Relaxed) == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(self.file.get_bytes(offset, count)?.to_vec())
+        }
+    }
+
+    let mut file = InMemoryBackend::new(vec![]);
+    write_i32_om_file(&mut file)?;
+    let backend = Arc::new(Backend {
+        file,
+        stall_after: AtomicUsize::new(usize::MAX),
+    });
+    let reader = OmFileReaderAsync::new(backend.clone()).await?;
+    let mut array = reader.expect_array()?;
+    array.set_max_concurrency(1.try_into().unwrap());
+    // Let the index request finish, then suspend the payload request.
+    backend.stall_after.store(1, Ordering::Relaxed);
+    let mut cx = Context::from_waker(Waker::noop());
+    let read = || Box::pin(array.read::<i32>(&[0..10, 0..10]));
+    let mut pending = read();
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    drop(pending);
+    assert!(matches!(
+        read().as_mut().poll(&mut cx),
+        std::task::Poll::Ready(Ok(_))
+    ));
+    Ok(())
+}

@@ -84,6 +84,8 @@ fn test_hierarchical_variables() -> Result<(), Box<dyn std::error::Error>> {
     {
         let reader =
             OmFileReader::from_file(file.path().to_str().ok_or("Non-UTF-8 temporary path")?)?;
+        let mapped: &[u8] = reader.backend().as_ref();
+        assert!(mapped.subslice_range(reader.name().as_bytes()).is_some());
         let reader = reader.expect_array()?;
 
         #[cfg(feature = "metadata-tree")]
@@ -153,7 +155,10 @@ async fn test_read_async() -> Result<(), Box<dyn std::error::Error>> {
     {
         let file_for_reading = file.reopen()?;
         let read_backend = MmapFile::new(file_for_reading, FileAccessMode::ReadOnly)?;
-        let async_reader = OmFileReaderAsync::new(Arc::new(read_backend)).await?;
+        let backend = Arc::new(read_backend);
+        let async_reader = OmFileReaderAsync::new(backend.clone()).await?;
+        assert_eq!(Arc::strong_count(&backend), 2);
+        assert!(std::ptr::eq(async_reader.backend(), backend.as_ref()));
         assert_eq!(async_reader.name(), "parent");
         let async_reader = async_reader.expect_array()?;
         // valid for all variables!
@@ -170,8 +175,10 @@ async fn test_read_async() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(async_reader.get_dimensions(), &[3, 3]);
         assert_eq!(async_reader.get_chunk_dimensions(), &[2, 2]);
 
-        // read data async tests!
-        let async_data = async_reader.read::<f32>(&[0..3, 0..3]).await?;
+        fn require_send<T: Send>(future: T) -> T {
+            future
+        }
+        let async_data = require_send(async_reader.read::<f32>(&[0..3, 0..3])).await?;
         assert_values(&async_data, [3, 3], 0);
 
         let partial_async = async_reader.read::<f32>(&[1..2, 0..3]).await?;
