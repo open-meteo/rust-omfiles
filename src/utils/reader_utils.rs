@@ -1,12 +1,12 @@
+use crate::OmOffsetSize;
 use crate::errors::OmFilesError;
 use crate::traits::OmFileArrayDataType;
-use crate::variable::{OmOffsetSize, Variable};
 use ndarray::{ArrayD, IxDyn};
 use num_traits::Zero;
 use om_file_format_core::{
-    OmError_t, OmHeaderType_t,
+    OmError_t,
     array::ReadPlan,
-    format::{self, LEGACY_HEADER_SIZE, TRAILER_SIZE},
+    format::{LEGACY_HEADER_SIZE, TRAILER_SIZE},
 };
 
 /// Only an unrecognized trailer permits fallback to a legacy header.
@@ -23,14 +23,6 @@ pub(crate) fn root_location(
         Err(OmError_t::ERROR_NOT_AN_OM_FILE) if file_size >= LEGACY_HEADER_SIZE as u64 => Ok(None),
         Err(_) => Err(OmFilesError::FileTooSmall),
     }
-}
-
-pub(crate) fn legacy_variable(bytes: &[u8]) -> Result<Variable, OmFilesError> {
-    let header = checked_read_span(bytes, 0, LEGACY_HEADER_SIZE as u64)?;
-    if format::header_type(header) != OmHeaderType_t::OM_HEADER_LEGACY {
-        return Err(OmFilesError::NotAnOmFile);
-    }
-    Variable::new(header, 0)
 }
 
 /// Restrict a backend response to the requested span before decoding.

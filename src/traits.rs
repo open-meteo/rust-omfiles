@@ -3,6 +3,7 @@ use crate::OmDataType;
 use crate::errors::OmFilesError;
 use crate::reader::OmFileReader;
 use crate::reader_async::OmFileReaderAsync;
+pub use crate::variable::MetadataBytes;
 use crate::variable::{OmOffsetSize, Variable};
 use om_file_format_core::array::{Element, IoLimits, ReadPlan};
 #[cfg(feature = "metadata-tree")]
@@ -77,6 +78,20 @@ pub trait OmFileReaderBackend: Send + Sync {
     /// This might be a borrowed slice for zero-copy backends (like mmap)
     /// or an owned `Vec<u8>` for others (like file IO).
     fn get_bytes(&self, offset: u64, count: u64) -> Result<Self::Bytes<'_>, OmFilesError>;
+
+    /// Return storage that a reader can retain for the life of a variable.
+    /// Backends with temporary buffers copy by default. Stable or owned
+    /// storage can be shared instead.
+    fn get_metadata(&self, offset: u64, count: u64) -> Result<MetadataBytes<Self>, OmFilesError> {
+        let data = self.get_bytes(offset, count)?;
+        let bytes = crate::utils::reader_utils::checked_read_span(&data, offset, count)?;
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(bytes.len()).map_err(|_| {
+            OmFilesError::DecoderError("Unable to allocate variable metadata".into())
+        })?;
+        owned.extend_from_slice(bytes);
+        Ok(MetadataBytes::Response(Box::new(owned)))
+    }
 }
 
 /// A trait for reading byte data asynchronously from different storage backends.
@@ -92,10 +107,23 @@ pub trait OmFileReaderBackendAsync: Send + Sync {
         _offset: u64,
         _count: u64,
     ) -> impl Future<Output = Result<Self::Bytes, OmFilesError>> + Send;
+
+    /// Retain the owned response without copying its contents.
+    fn get_metadata_async(
+        &self,
+        offset: u64,
+        count: u64,
+    ) -> impl Future<Output = Result<MetadataBytes<Self>, OmFilesError>> + Send {
+        async move {
+            let bytes = self.get_bytes_async(offset, count).await?;
+            Ok(MetadataBytes::Response(Box::new(bytes)))
+        }
+    }
 }
 
 pub(crate) trait OmFileVariableImpl {
-    fn variable(&self) -> &Variable;
+    type Backend;
+    fn variable(&self) -> &Variable<Self::Backend>;
 }
 
 /// Represents any variable within an OM file structure.
@@ -122,26 +150,27 @@ pub trait OmFileVariable {
 // Blanket implementation of OmFileVariable for types implementing OmFileVariableImpl
 impl<T: OmFileVariableImpl> OmFileVariable for T {
     fn data_type(&self) -> OmDataType {
-        OmDataType::from_core(self.variable().view().data_type())
+        self.variable().data_type
     }
 
     fn name(&self) -> &str {
-        str::from_utf8(self.variable().view().name()).unwrap_or_default()
+        self.variable().name()
     }
 
     fn number_of_children(&self) -> u32 {
-        self.variable().view().child_sizes().len() as u32
+        self.variable().children.len() as u32
     }
 }
 
 pub(crate) trait OmScalarVariableImpl: OmFileVariableImpl + OmFileVariable {
     /// Read a scalar value of the specified type
     fn read_scalar<T: OmFileScalarDataType>(&self) -> Option<T> {
-        if T::DATA_TYPE_SCALAR != self.data_type() {
+        let view = self.variable().view().ok()?;
+        if T::DATA_TYPE_SCALAR != OmDataType::from_core(view.data_type()) {
             return None;
         }
 
-        self.variable().view().scalar().map(T::from_raw_bytes)
+        view.scalar().map(T::from_raw_bytes)
     }
 }
 
@@ -160,15 +189,16 @@ impl<T: OmScalarVariableImpl> OmScalarVariable for T {
 
 pub(crate) trait OmArrayVariableImpl: OmFileVariableImpl + Sized {
     fn limits(&self) -> IoLimits;
+    fn view(&self) -> &om_file_format_core::format::VariableView<'_>;
 
     fn array_view<T: OmFileArrayDataType>(
         &self,
     ) -> Result<om_file_format_core::format::VariableView<'_>, OmFilesError> {
-        let view = self.variable().view();
+        let view = self.view();
         if T::ARRAY_TYPE != view.data_type() {
             return Err(OmFilesError::InvalidDataType);
         }
-        Ok(view)
+        Ok(*view)
     }
 
     fn contiguous_plan<T: OmFileArrayDataType>(
@@ -228,17 +258,17 @@ pub trait OmArrayVariable {
 impl<T: OmArrayVariableImpl> OmArrayVariable for T {
     /// Returns the compression type of the variable
     fn compression(&self) -> crate::OmCompressionType {
-        crate::OmCompressionType::from_core(self.variable().view().compression())
+        crate::OmCompressionType::from_core(self.view().compression())
     }
 
     /// Returns the scale factor of the variable
     fn scale_factor(&self) -> f32 {
-        self.variable().view().scale_factor()
+        self.view().scale_factor()
     }
 
     /// Returns the add offset of the variable
     fn add_offset(&self) -> f32 {
-        self.variable().view().add_offset()
+        self.view().add_offset()
     }
 
     /// Returns the dimensions of the variable
@@ -253,15 +283,17 @@ impl<T: OmArrayVariableImpl> OmArrayVariable for T {
 }
 
 pub(crate) trait OmFileReadableImpl<Backend: OmFileReaderBackend>:
-    OmFileVariableImpl + OmFileVariable
+    OmFileVariableImpl<Backend = Backend> + OmFileVariable
 {
     fn new_from_offset(
         &self,
         offset_size: OmOffsetSize,
-    ) -> Result<OmFileReader<Backend>, OmFilesError>;
+    ) -> Result<OmFileReader<Backend>, OmFilesError> {
+        OmFileReader::from_location(self.variable().backend.clone(), Some(offset_size))
+    }
 
     fn get_child_by_index(&self, index: u32) -> Option<OmFileReader<Backend>> {
-        let offset_size = self.variable().view().child(index as usize)?;
+        let offset_size = self.variable().children.get(index as usize)?.clone();
         self.new_from_offset(offset_size).ok()
     }
 
@@ -378,15 +410,17 @@ where
 }
 
 pub(crate) trait OmFileAsyncReadableImpl<Backend: OmFileReaderBackendAsync>:
-    OmFileVariableImpl + OmFileVariable
+    OmFileVariableImpl<Backend = Backend> + OmFileVariable
 {
     async fn new_from_offset(
         &self,
         offset_size: OmOffsetSize,
-    ) -> Result<OmFileReaderAsync<Backend>, OmFilesError>;
+    ) -> Result<OmFileReaderAsync<Backend>, OmFilesError> {
+        OmFileReaderAsync::from_location(self.variable().backend.clone(), Some(offset_size)).await
+    }
 
     async fn get_child_by_index(&self, index: u32) -> Option<OmFileReaderAsync<Backend>> {
-        let offset_size = self.variable().view().child(index as usize)?;
+        let offset_size = self.variable().children.get(index as usize)?.clone();
         self.new_from_offset(offset_size).await.ok()
     }
 

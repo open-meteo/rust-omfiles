@@ -518,6 +518,71 @@ fn write_grid(data: &ArrayD<f32>) -> Result<InMemoryBackend, OmFilesError> {
 }
 
 #[test]
+fn metadata_retains_the_original_buffer() -> Result<(), OmFilesError> {
+    let backend = Arc::new(write_grid(&grid())?);
+    let reader = OmFileReader::new(backend.clone())?;
+    assert_eq!(Arc::strong_count(&backend), 2); // Caller and reader.
+    let bytes = backend.get_bytes(0, backend.count() as u64)?;
+    assert!(bytes.subslice_range(reader.name().as_bytes()).is_some());
+    drop(backend);
+    assert_eq!(reader.name(), "data");
+    assert!(Arc::try_unwrap(reader.into_backend()).is_ok());
+    Ok(())
+}
+
+#[apply(test!)]
+async fn child_retains_its_response_after_parent_is_dropped() -> Result<(), OmFilesError> {
+    use omfiles::traits::OmFileAsyncReadable;
+    use std::sync::{Mutex, Weak};
+
+    struct Remote {
+        file: InMemoryBackend,
+        responses: Mutex<Vec<Weak<[u8]>>>,
+    }
+
+    impl OmFileReaderBackendAsync for Remote {
+        type Bytes = Arc<[u8]>;
+
+        fn count_async(&self) -> usize {
+            self.file.count()
+        }
+
+        async fn get_bytes_async(
+            &self,
+            offset: u64,
+            count: u64,
+        ) -> Result<Self::Bytes, OmFilesError> {
+            let bytes: Arc<[u8]> = self.file.get_bytes(offset, count)?.into();
+            self.responses.lock().unwrap().push(Arc::downgrade(&bytes));
+            Ok(bytes)
+        }
+    }
+
+    let mut file = InMemoryBackend::new(Vec::new());
+    let mut writer = OmFileWriter::new(&mut file, 1024);
+    let child = writer.write_scalar(42_i32, "value", &[])?;
+    let root = writer.write_none("root", &[child])?;
+    writer.write_trailer(root)?;
+    let backend = Arc::new(Remote {
+        file,
+        responses: Mutex::default(),
+    });
+    let parent = OmFileReaderAsync::new(backend.clone()).await?;
+    let child = parent.get_child_by_index(0).await.unwrap();
+    drop(parent);
+    assert_eq!(child.name(), "value");
+    assert_eq!(child.expect_scalar()?.read_scalar::<i32>(), Some(42));
+
+    let responses = backend.responses.lock().unwrap();
+    assert_eq!(responses.len(), 3); // Trailer, root, child.
+    assert!(responses[0].upgrade().is_none());
+    assert!(responses[1].upgrade().is_none());
+    let record = responses[2].upgrade().unwrap();
+    assert!(record.subslice_range(child.name().as_bytes()).is_some());
+    Ok(())
+}
+
+#[test]
 fn test_nan() -> Result<(), Box<dyn std::error::Error>> {
     let mut backend = InMemoryBackend::new(vec![]);
 

@@ -10,6 +10,20 @@ revision automatically.
 
 The file format is documented in the [open-meteo/om-file-format](https://github.com/open-meteo/om-file-format/blob/main/README.md) repository.
 
+## Reader storage
+
+A reader uses the same backend for metadata and data throughout its lifetime.
+Use `reader.backend()` to borrow it or `reader.into_backend()` to consume the
+reader and recover its `Arc`. Open a new reader to use a different backend.
+
+Mapped and in-memory files share the original storage. Async backends retain the
+response returned by `get_bytes_async`. A child reader can outlive its parent.
+
+For custom synchronous backends, `get_metadata` copies temporary bytes by
+default. Override it to return `MetadataBytes::Shared` for a stable, complete
+file or `MetadataBytes::Response` for an owned range. These bytes must remain
+unchanged while the reader uses them.
+
 ## Development
 
 ```bash

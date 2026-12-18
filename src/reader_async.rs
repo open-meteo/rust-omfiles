@@ -7,7 +7,7 @@ use crate::traits::{
     OmArrayVariableImpl, OmFileArrayDataType, OmFileAsyncReadableImpl, OmFileReaderBackendAsync,
     OmFileVariable, OmFileVariableImpl,
 };
-use crate::utils::reader_utils::{checked_read_span, legacy_variable, root_location};
+use crate::utils::reader_utils::{checked_read_span, root_location};
 use crate::variable::Variable;
 use async_lock::Semaphore;
 use futures_util::{StreamExt, stream::FuturesOrdered};
@@ -15,7 +15,7 @@ use ndarray::ArrayD;
 use num_traits::Zero;
 use om_file_format_core::{
     array::{IoLimits, ReadPlan, Scratch},
-    format::{LEGACY_HEADER_SIZE, TRAILER_SIZE},
+    format::{LEGACY_HEADER_SIZE, TRAILER_SIZE, VariableView},
 };
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -23,25 +23,25 @@ use std::sync::Arc;
 
 /// Represents any variable in an OmFile and allows access to it via an async backend.
 pub struct OmFileReaderAsync<Backend> {
-    /// The backend that provides asynchronous data access
-    backend: Arc<Backend>,
-    variable: Variable,
+    variable: Variable<Backend>,
 }
 
 impl<Backend> OmFileReaderAsync<Backend> {
     /// Borrow the backend used to open this reader.
     pub fn backend(&self) -> &Backend {
-        &self.backend
+        &self.variable.backend
     }
 
     /// Consume the reader and recover its shared backend handle.
     pub fn into_backend(self) -> Arc<Backend> {
-        self.backend
+        self.variable.backend
     }
 }
 
 impl<Backend: OmFileReaderBackendAsync> OmFileVariableImpl for OmFileReaderAsync<Backend> {
-    fn variable(&self) -> &Variable {
+    type Backend = Backend;
+
+    fn variable(&self) -> &Variable<Backend> {
         &self.variable
     }
 }
@@ -49,16 +49,6 @@ impl<Backend: OmFileReaderBackendAsync> OmFileVariableImpl for OmFileReaderAsync
 impl<Backend: OmFileReaderBackendAsync> OmFileAsyncReadableImpl<Backend>
     for OmFileReaderAsync<Backend>
 {
-    async fn new_from_offset(
-        &self,
-        offset_size: OmOffsetSize,
-    ) -> Result<OmFileReaderAsync<Backend>, OmFilesError> {
-        let variable = create_variable_from_offset(&self.backend, &offset_size).await?;
-        Ok(OmFileReaderAsync {
-            backend: self.backend.clone(),
-            variable,
-        })
-    }
 }
 
 impl<Backend: OmFileReaderBackendAsync> OmFileReaderAsync<Backend> {
@@ -72,22 +62,27 @@ impl<Backend: OmFileReaderBackendAsync> OmFileReaderAsync<Backend> {
             let bytes = backend.get_bytes_async(offset, TRAILER_SIZE as u64).await?;
             root_location(&bytes, offset)?
         };
-        let variable = match root {
-            Some(location) => create_variable_from_offset(&backend, &location).await?,
-            None => legacy_variable(
-                &backend
-                    .get_bytes_async(0, LEGACY_HEADER_SIZE as u64)
-                    .await?,
-            )?,
-        };
-        Ok(Self { backend, variable })
+        Self::from_location(backend, root).await
+    }
+
+    pub(crate) async fn from_location(
+        backend: Arc<Backend>,
+        root: Option<OmOffsetSize>,
+    ) -> Result<Self, OmFilesError> {
+        let legacy = root.is_none();
+        let location = root.unwrap_or_else(|| OmOffsetSize::new(0, LEGACY_HEADER_SIZE as u64));
+        let bytes = backend
+            .get_metadata_async(location.offset, location.size)
+            .await?;
+        let variable = Variable::new(backend, bytes, location, legacy)?;
+        Ok(Self { variable })
     }
 
     pub fn expect_scalar<'a>(&'a self) -> Result<OmFileScalar<'a, Backend>, OmFilesError> {
         if !self.data_type().is_scalar() {
             return Err(OmFilesError::InvalidDataType);
         }
-        Ok(OmFileScalar::new(&self.backend, &self.variable))
+        Ok(OmFileScalar::new(&self.variable))
     }
 
     pub fn expect_array<'a>(&'a self) -> Result<OmFileAsyncArray<'a, Backend>, OmFilesError> {
@@ -106,8 +101,8 @@ impl<Backend: OmFileReaderBackendAsync> OmFileReaderAsync<Backend> {
             return Err(OmFilesError::InvalidDataType);
         }
         Ok(OmFileAsyncArray {
-            backend: &self.backend,
             variable: &self.variable,
+            view: self.variable.view()?,
             semaphore: Semaphore::new(16),
             max_concurrency: 16,
             limits: IoLimits {
@@ -120,10 +115,9 @@ impl<Backend: OmFileReaderBackendAsync> OmFileReaderAsync<Backend> {
 
 /// Represents an array variable in an OmFile and allows access to it via an async backend.
 pub struct OmFileAsyncArray<'a, Backend> {
-    /// The backend that provides asynchronous data access
-    backend: &'a Arc<Backend>,
     /// Container for variable metadata and raw data
-    variable: &'a Variable,
+    variable: &'a Variable<Backend>,
+    view: VariableView<'a>,
     /// Maximum number of concurrent data fetching operations
     semaphore: Semaphore,
     max_concurrency: usize,
@@ -132,7 +126,9 @@ pub struct OmFileAsyncArray<'a, Backend> {
 }
 
 impl<'a, Backend: OmFileReaderBackendAsync> OmFileVariableImpl for OmFileAsyncArray<'a, Backend> {
-    fn variable(&self) -> &Variable {
+    type Backend = Backend;
+
+    fn variable(&self) -> &Variable<Backend> {
         self.variable
     }
 }
@@ -140,19 +136,13 @@ impl<'a, Backend: OmFileReaderBackendAsync> OmFileVariableImpl for OmFileAsyncAr
 impl<'a, Backend: OmFileReaderBackendAsync> OmFileAsyncReadableImpl<Backend>
     for OmFileAsyncArray<'a, Backend>
 {
-    async fn new_from_offset(
-        &self,
-        offset: OmOffsetSize,
-    ) -> Result<OmFileReaderAsync<Backend>, OmFilesError> {
-        let variable = create_variable_from_offset(self.backend, &offset).await?;
-        Ok(OmFileReaderAsync {
-            backend: self.backend.clone(),
-            variable,
-        })
-    }
 }
 
 impl<'a, Backend: OmFileReaderBackendAsync> OmArrayVariableImpl for OmFileAsyncArray<'a, Backend> {
+    fn view(&self) -> &VariableView<'_> {
+        &self.view
+    }
+
     fn limits(&self) -> IoLimits {
         self.limits
     }
@@ -213,7 +203,10 @@ impl<'a, Backend: OmFileReaderBackendAsync> OmFileAsyncArray<'a, Backend> {
             let len = range.end - range.start;
             let table = {
                 let _permit = self.semaphore.acquire().await;
-                self.backend.get_bytes_async(range.start, len).await?
+                self.variable
+                    .backend
+                    .get_bytes_async(range.start, len)
+                    .await?
             };
             let mut batches = index.batches(checked_read_span(&table, range.start, len)?)?;
             // Each operation buffers at most one window of ordered results.
@@ -227,6 +220,7 @@ impl<'a, Backend: OmFileReaderBackendAsync> OmFileAsyncArray<'a, Backend> {
                         let range = batch.bytes();
                         let _permit = self.semaphore.acquire().await;
                         let bytes = self
+                            .variable
                             .backend
                             .get_bytes_async(range.start, range.end - range.start)
                             .await
@@ -249,16 +243,4 @@ impl<'a, Backend: OmFileReaderBackendAsync> OmFileAsyncArray<'a, Backend> {
 
         Ok(())
     }
-}
-
-/// Fetch one bounded metadata record.
-async fn create_variable_from_offset<Backend: OmFileReaderBackendAsync>(
-    backend: &Arc<Backend>,
-    offset_size: &OmOffsetSize,
-) -> Result<Variable, OmFilesError> {
-    let var_data = backend
-        .get_bytes_async(offset_size.offset, offset_size.size)
-        .await?;
-    let var_data = checked_read_span(&var_data, offset_size.offset, offset_size.size)?;
-    Variable::new(var_data, offset_size.offset)
 }
