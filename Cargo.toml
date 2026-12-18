@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 memmap2 = "0.9"
-om-file-format-core = { git = "https://github.com/open-meteo/om-file-format-core-rs", rev = "fdf8670c60c31132ab838a804d635c892deec9ae", default-features = false }
+om-file-format-core = { git = "https://github.com/open-meteo/om-file-format-core-rs", rev = "f9430690670b4e0a57b2ff3e34e9b914a8b5271f", default-features = false }
 ndarray = "0.17"
 num-traits = "0.2"
 thiserror = "2.0"
