@@ -32,11 +32,23 @@ fn get_executor() -> &'static Executor<'static> {
 /// Represents any variable in an OmFile and allows access to it via an async backend.
 pub struct OmFileReaderAsync<Backend> {
     /// The backend that provides asynchronous data access
-    pub backend: Arc<Backend>,
+    backend: Arc<Backend>,
     /// Direct access to the C variable pointer + safety anchor
     variable: OmVariablePtr,
     /// Metadata location, can be used to re-enter the file hierarchy via the backend
     offset_size: OmOffsetSize,
+}
+
+impl<Backend> OmFileReaderAsync<Backend> {
+    /// Borrow the backend used to open this reader.
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// Consume the reader and recover its shared backend handle.
+    pub fn into_backend(self) -> Arc<Backend> {
+        self.backend
+    }
 }
 
 impl<Backend: OmFileReaderBackendAsync> OmFileVariableImpl for OmFileReaderAsync<Backend> {
