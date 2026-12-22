@@ -7,6 +7,7 @@ use crate::traits::{
     OmArrayVariableImpl, OmFileArrayDataType, OmFileAsyncReadableImpl, OmFileReaderBackendAsync,
     OmFileVariable, OmFileVariableImpl,
 };
+use crate::utils::byte_range::checked_byte_range;
 use crate::utils::reader_utils::{ScratchCache, checked_read_span, root_location};
 use crate::variable::Variable;
 use async_lock::Semaphore;
@@ -200,9 +201,24 @@ impl<'a, Backend: OmFileReaderBackendAsync> OmFileAsyncArray<'a, Backend> {
             return Ok(());
         }
         let mut scratch = self.scratch.take(plan)?;
+        let shared = self.variable.shared_file();
         for index in plan.index_reads() {
             let range = index.bytes();
             let len = range.end - range.start;
+            // The mapping already contains the index and payloads. Fetching
+            // them through the async backend would schedule and copy each one.
+            if let Some(file) = shared {
+                let table = &file[checked_byte_range(range.start, len, file.len())?];
+                for batch in index.batches(table)? {
+                    let batch = batch?;
+                    let range = batch.bytes();
+                    let span = checked_byte_range(range.start, range.end - range.start, file.len())
+                        .map_err(|e| OmFilesError::TaskError(e.to_string()))?;
+                    batch.decode(&file[span], output, &mut scratch)?;
+                }
+                continue;
+            }
+
             let table = {
                 let _permit = self.semaphore.acquire().await;
                 self.variable

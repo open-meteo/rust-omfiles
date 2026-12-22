@@ -811,3 +811,34 @@ async fn test_supported_numeric_types_roundtrip() -> Result<(), Box<dyn std::err
     );
     Ok(())
 }
+
+#[apply(test!)]
+async fn mapped_async_reads_across_chunk_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    use omfiles::{FileAccessMode, MmapFile};
+    use std::io::Write;
+    let values = ArrayD::from_shape_vec(vec![4, 4], (0..16).collect::<Vec<i32>>())?;
+    let mut backend = InMemoryBackend::new(vec![]);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
+    let mut array = writer.prepare_array::<i32>(
+        vec![4, 4],
+        vec![2, 2],
+        OmCompressionType::PforDelta2d,
+        1.0,
+        0.0,
+    )?;
+    array.write_data(values.view(), None, None)?;
+    let array = array.finalize();
+    let root = writer.write_array(array, "array", &[])?;
+    writer.write_trailer(root)?;
+    drop(writer);
+    let mut file = tempfile::tempfile()?;
+    file.write_all(backend.get_bytes(0, backend.count() as u64)?)?;
+    let map = MmapFile::new(file, FileAccessMode::ReadOnly)?;
+    let reader = OmFileReaderAsync::new(Arc::new(map)).await?;
+    let array = reader.expect_array_with_io_sizes(1, 0)?;
+    assert_eq!(
+        array.read::<i32>(&[1..3, 1..3]).await?.as_slice().unwrap(),
+        &[5, 6, 9, 10]
+    );
+    Ok(())
+}

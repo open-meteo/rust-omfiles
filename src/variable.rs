@@ -93,6 +93,13 @@ impl<Backend> Variable<Backend> {
         })
     }
 
+    pub fn shared_file(&self) -> Option<&[u8]> {
+        match &self.record {
+            MetadataBytes::Shared(file) => Some(file(&self.backend)),
+            MetadataBytes::Response(_) => None,
+        }
+    }
+
     pub fn name(&self) -> &str {
         self.record
             .bytes(&self.backend, &self.location)
