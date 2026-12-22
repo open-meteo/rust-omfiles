@@ -5,9 +5,28 @@ use ndarray::{ArrayD, IxDyn};
 use num_traits::Zero;
 use om_file_format_core::{
     OmError_t,
-    array::ReadPlan,
+    array::{ReadPlan, Scratch},
     format::{LEGACY_HEADER_SIZE, TRAILER_SIZE},
 };
+
+/// Keep one initialized buffer per array. Its chunk dimensions and encoding
+/// fix the size across selections. Concurrent reads never lock across I/O.
+#[derive(Default)]
+pub(crate) struct ScratchCache(std::sync::Mutex<Option<Scratch>>);
+
+impl ScratchCache {
+    pub fn take(&self, plan: &ReadPlan) -> Result<Scratch, OmFilesError> {
+        let cached = self.0.lock().unwrap().take();
+        match cached {
+            Some(buffer) => Ok(buffer),
+            None => Ok(Scratch::new(plan.buffer_size())?),
+        }
+    }
+
+    pub fn put(&self, buffer: Scratch) {
+        *self.0.lock().unwrap() = Some(buffer);
+    }
+}
 
 /// Only an unrecognized trailer permits fallback to a legacy header.
 /// A short backend response or malformed V3 root is an error.
