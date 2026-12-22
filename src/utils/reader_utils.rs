@@ -9,7 +9,7 @@ use om_file_format_core::{
     format::{LEGACY_HEADER_SIZE, TRAILER_SIZE},
 };
 
-/// Keep one initialized buffer per array. Its chunk dimensions and encoding
+/// Keep one initialized buffer per variable across array views. Its chunk dimensions and encoding
 /// fix the size across selections. Concurrent reads never lock across I/O.
 #[derive(Default)]
 pub(crate) struct ScratchCache(std::sync::Mutex<Option<Scratch>>);

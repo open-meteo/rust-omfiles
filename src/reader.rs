@@ -7,7 +7,7 @@ use crate::traits::{
     OmArrayVariableImpl, OmFileArrayDataType, OmFileReadableImpl, OmFileReaderBackend,
     OmFileVariable, OmFileVariableImpl, OmScalarVariableImpl,
 };
-use crate::utils::reader_utils::{ScratchCache, checked_read_span, root_location};
+use crate::utils::reader_utils::{checked_read_span, root_location};
 use crate::variable::Variable;
 use ndarray::ArrayD;
 use num_traits::Zero;
@@ -100,7 +100,6 @@ impl<Backend: OmFileReaderBackend> OmFileReader<Backend> {
         Ok(OmFileArray {
             variable: &self.variable,
             view: self.variable.view()?,
-            scratch: ScratchCache::default(),
             limits: IoLimits {
                 max: io_size_max,
                 merge: io_size_merge,
@@ -139,7 +138,6 @@ pub struct OmFileArray<'a, Backend> {
     view: VariableView<'a>,
 
     limits: IoLimits,
-    scratch: ScratchCache,
 }
 
 impl<'a, Backend> OmFileVariableImpl for OmFileArray<'a, Backend> {
@@ -190,7 +188,7 @@ impl<'a, Backend: OmFileReaderBackend> OmFileArray<'a, Backend> {
         if plan.is_empty() {
             return Ok(());
         }
-        let mut scratch = self.scratch.take(plan)?;
+        let mut scratch = self.variable.scratch.take(plan)?;
         for index in plan.index_reads() {
             let range = index.bytes();
             let len = range.end - range.start;
@@ -207,7 +205,7 @@ impl<'a, Backend: OmFileReaderBackend> OmFileArray<'a, Backend> {
                 )?;
             }
         }
-        self.scratch.put(scratch);
+        self.variable.scratch.put(scratch);
         Ok(())
     }
 

@@ -1,7 +1,10 @@
 //! A reader retains storage and offsets. Typed views borrow from the reader.
 use crate::{
     OmDataType, OmFilesError,
-    utils::{byte_range::checked_byte_range, reader_utils::checked_read_span},
+    utils::{
+        byte_range::checked_byte_range,
+        reader_utils::{ScratchCache, checked_read_span},
+    },
 };
 pub use om_file_format_core::format::FileRange as OmOffsetSize;
 use om_file_format_core::{
@@ -43,6 +46,7 @@ pub(crate) struct Variable<Backend> {
     pub(crate) backend: Arc<Backend>,
     pub(crate) location: OmOffsetSize,
     record: MetadataBytes<Backend>,
+    pub(crate) scratch: ScratchCache,
     name: Range<usize>,
     pub(crate) data_type: OmDataType,
     pub(crate) children: Vec<OmOffsetSize>,
@@ -86,6 +90,7 @@ impl<Backend> Variable<Backend> {
             backend,
             location,
             record,
+            scratch: ScratchCache::default(),
             name: name.into(),
             data_type,
             children,

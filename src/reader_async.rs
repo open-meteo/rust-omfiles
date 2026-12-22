@@ -8,7 +8,7 @@ use crate::traits::{
     OmFileVariable, OmFileVariableImpl,
 };
 use crate::utils::byte_range::checked_byte_range;
-use crate::utils::reader_utils::{ScratchCache, checked_read_span, root_location};
+use crate::utils::reader_utils::{checked_read_span, root_location};
 use crate::variable::Variable;
 use async_lock::Semaphore;
 use futures_util::{StreamExt, stream::FuturesOrdered};
@@ -106,7 +106,6 @@ impl<Backend: OmFileReaderBackendAsync> OmFileReaderAsync<Backend> {
             view: self.variable.view()?,
             semaphore: Semaphore::new(16),
             max_concurrency: 16,
-            scratch: ScratchCache::default(),
             limits: IoLimits {
                 max: io_size_max,
                 merge: io_size_merge,
@@ -125,7 +124,6 @@ pub struct OmFileAsyncArray<'a, Backend> {
     max_concurrency: usize,
 
     limits: IoLimits,
-    scratch: ScratchCache,
 }
 
 impl<'a, Backend: OmFileReaderBackendAsync> OmFileVariableImpl for OmFileAsyncArray<'a, Backend> {
@@ -200,7 +198,7 @@ impl<'a, Backend: OmFileReaderBackendAsync> OmFileAsyncArray<'a, Backend> {
         if plan.is_empty() {
             return Ok(());
         }
-        let mut scratch = self.scratch.take(plan)?;
+        let mut scratch = self.variable.scratch.take(plan)?;
         let shared = self.variable.shared_file();
         for index in plan.index_reads() {
             let range = index.bytes();
@@ -259,7 +257,7 @@ impl<'a, Backend: OmFileReaderBackendAsync> OmFileAsyncArray<'a, Backend> {
             }
         }
 
-        self.scratch.put(scratch);
+        self.variable.scratch.put(scratch);
         Ok(())
     }
 }
