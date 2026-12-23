@@ -7,7 +7,7 @@ use std::fs::File;
 
 use crate::{
     errors::OmFilesError,
-    traits::{OmFileReaderBackend, OmFileReaderBackendAsync},
+    traits::{MetadataBytes, OmFileReaderBackend, OmFileReaderBackendAsync},
     utils::byte_range::checked_byte_range,
 };
 
@@ -69,7 +69,17 @@ impl MmapFile {
     }
 }
 
+impl AsRef<[u8]> for MmapFile {
+    fn as_ref(&self) -> &[u8] {
+        self.data.bytes()
+    }
+}
+
 impl OmFileReaderBackend for MmapFile {
+    fn get_metadata(&self, _: u64, _: u64) -> Result<MetadataBytes<Self>, OmFilesError> {
+        Ok(MetadataBytes::Shared(Self::as_ref))
+    }
+
     type Bytes<'a> = &'a [u8];
 
     fn count(&self) -> usize {
@@ -96,6 +106,14 @@ impl OmFileReaderBackend for MmapFile {
 }
 
 impl OmFileReaderBackendAsync for MmapFile {
+    async fn get_metadata_async(
+        &self,
+        offset: u64,
+        count: u64,
+    ) -> Result<MetadataBytes<Self>, OmFilesError> {
+        self.get_metadata(offset, count)
+    }
+
     type Bytes = Vec<u8>;
 
     fn count_async(&self) -> usize {

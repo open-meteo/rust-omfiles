@@ -1,6 +1,5 @@
 use macro_rules_attribute::apply;
 use ndarray::{Array2, ArrayD, s};
-use om_file_format_sys::{fpxdec32, fpxenc32};
 use omfiles::{
     InMemoryBackend, OmCompressionType, OmDataType, OmFilesError,
     reader::OmFileReader,
@@ -15,48 +14,44 @@ use smol_macros::test;
 use std::sync::Arc;
 
 #[test]
-fn turbo_pfor_roundtrip() {
-    let data: Vec<f32> = vec![10.0, 22.0, 23.0, 24.0];
-    let length = data.len();
-
-    // create buffers for compression and decompression!
-    let compressed_buffer = vec![0; 10];
-    let compressed = compressed_buffer.as_slice();
-    let decompress_buffer = vec![0.0; 10];
-    let decompressed = decompress_buffer.as_slice();
-
-    // compress data
-    let compressed_size = unsafe {
-        fpxenc32(
-            data.as_ptr() as *mut u32,
-            length,
-            compressed.as_ptr() as *mut u8,
-            0,
-        )
-    };
-    if compressed_size >= compressed.len() {
-        panic!("Compress Buffer too small");
-    }
-
-    // decompress data
-    let decompressed_size = unsafe {
-        fpxdec32(
-            compressed.as_ptr() as *mut u8,
-            length,
-            decompressed.as_ptr() as *mut u32,
-            0,
-        )
-    };
-    if decompressed_size >= decompressed.len() {
-        panic!("Decompress Buffer too small");
-    }
-
-    // this should be equal (we check it in the reader)
-    // here we have a problem if length is only 1 and the exponent of the
-    // float is greater than 0 (e.g. the value is greater than 10)
-    // NOTE: This fails with 4 != 5 in the original turbo-pfor code
-    assert_eq!(decompressed_size, compressed_size);
-    assert_eq!(data[..length], decompressed[..length]);
+fn read_into_offset_across_threads() -> Result<(), OmFilesError> {
+    let mut backend = InMemoryBackend::new(vec![]);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
+    let mut array = writer.prepare_array::<i32>(
+        vec![2, 2],
+        vec![1, 2],
+        OmCompressionType::PforDelta2d,
+        1.0,
+        0.0,
+    )?;
+    array.write_data(
+        ndarray::array![[1, 2], [3, 4]].view().into_dyn(),
+        None,
+        None,
+    )?;
+    let meta = array.finalize();
+    let root = writer.write_array(meta, "data", &[])?;
+    writer.write_trailer(root)?;
+    let reader = OmFileReader::new(Arc::new(backend))?;
+    let array = reader.expect_array()?;
+    let mut output = ArrayD::<i32>::from_elem(vec![3, 3], -1);
+    let ranges = [0..2, 0..2];
+    assert!(
+        array
+            .read_into(&mut output, &ranges, &[1, 1], &[4, 4])
+            .is_err()
+    );
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| array.read_into(&mut output, &ranges, &[1, 1], &[3, 3]))
+            .join()
+            .unwrap()
+    })?;
+    assert_eq!(
+        output.as_slice().unwrap(),
+        &[-1, -1, -1, -1, 1, 2, -1, 3, 4]
+    );
+    Ok(())
 }
 
 #[test]
@@ -523,6 +518,71 @@ fn write_grid(data: &ArrayD<f32>) -> Result<InMemoryBackend, OmFilesError> {
 }
 
 #[test]
+fn metadata_retains_the_original_buffer() -> Result<(), OmFilesError> {
+    let backend = Arc::new(write_grid(&grid())?);
+    let reader = OmFileReader::new(backend.clone())?;
+    assert_eq!(Arc::strong_count(&backend), 2); // Caller and reader.
+    let bytes = backend.get_bytes(0, backend.count() as u64)?;
+    assert!(bytes.subslice_range(reader.name().as_bytes()).is_some());
+    drop(backend);
+    assert_eq!(reader.name(), "data");
+    assert!(Arc::try_unwrap(reader.into_backend()).is_ok());
+    Ok(())
+}
+
+#[apply(test!)]
+async fn child_retains_its_response_after_parent_is_dropped() -> Result<(), OmFilesError> {
+    use omfiles::traits::OmFileAsyncReadable;
+    use std::sync::{Mutex, Weak};
+
+    struct Remote {
+        file: InMemoryBackend,
+        responses: Mutex<Vec<Weak<[u8]>>>,
+    }
+
+    impl OmFileReaderBackendAsync for Remote {
+        type Bytes = Arc<[u8]>;
+
+        fn count_async(&self) -> usize {
+            self.file.count()
+        }
+
+        async fn get_bytes_async(
+            &self,
+            offset: u64,
+            count: u64,
+        ) -> Result<Self::Bytes, OmFilesError> {
+            let bytes: Arc<[u8]> = self.file.get_bytes(offset, count)?.into();
+            self.responses.lock().unwrap().push(Arc::downgrade(&bytes));
+            Ok(bytes)
+        }
+    }
+
+    let mut file = InMemoryBackend::new(Vec::new());
+    let mut writer = OmFileWriter::new(&mut file, 1024);
+    let child = writer.write_scalar(42_i32, "value", &[])?;
+    let root = writer.write_none("root", &[child])?;
+    writer.write_trailer(root)?;
+    let backend = Arc::new(Remote {
+        file,
+        responses: Mutex::default(),
+    });
+    let parent = OmFileReaderAsync::new(backend.clone()).await?;
+    let child = parent.get_child_by_index(0).await.unwrap();
+    drop(parent);
+    assert_eq!(child.name(), "value");
+    assert_eq!(child.expect_scalar()?.read_scalar::<i32>(), Some(42));
+
+    let responses = backend.responses.lock().unwrap();
+    assert_eq!(responses.len(), 3); // Trailer, root, child.
+    assert!(responses[0].upgrade().is_none());
+    assert!(responses[1].upgrade().is_none());
+    let record = responses[2].upgrade().unwrap();
+    assert!(record.subslice_range(child.name().as_bytes()).is_some());
+    Ok(())
+}
+
+#[test]
 fn test_nan() -> Result<(), Box<dyn std::error::Error>> {
     let mut backend = InMemoryBackend::new(vec![]);
 
@@ -562,14 +622,14 @@ fn test_nan() -> Result<(), Box<dyn std::error::Error>> {
 // Reuse the checked memory backend for async reads without filesystem I/O.
 struct AsyncMemory(Arc<InMemoryBackend>);
 impl OmFileReaderBackendAsync for AsyncMemory {
-    type Bytes = Vec<u8>;
+    type Bytes = Box<[u8]>;
 
     fn count_async(&self) -> usize {
         self.0.count()
     }
 
-    async fn get_bytes_async(&self, offset: u64, count: u64) -> Result<Vec<u8>, OmFilesError> {
-        Ok(self.0.get_bytes(offset, count)?.to_vec())
+    async fn get_bytes_async(&self, offset: u64, count: u64) -> Result<Self::Bytes, OmFilesError> {
+        Ok(self.0.get_bytes(offset, count)?.into())
     }
 }
 
@@ -736,6 +796,7 @@ async fn test_supported_numeric_types_roundtrip() -> Result<(), Box<dyn std::err
         ],
         [0.0f32, -0.0, 1.5, -2.5]
     );
+    roundtrip!(f32, FpxXor2d, [], [10.0f32, 22.0, 23.0, 24.0]);
     roundtrip!(
         f64,
         FpxXor2d,
@@ -747,6 +808,37 @@ async fn test_supported_numeric_types_roundtrip() -> Result<(), Box<dyn std::err
             f64::from_bits(0x7ff8_0000_0000_1234)
         ],
         [0.0f64, -0.0, 1.5, -2.5]
+    );
+    Ok(())
+}
+
+#[apply(test!)]
+async fn mapped_async_reads_across_chunk_boundaries() -> Result<(), Box<dyn std::error::Error>> {
+    use omfiles::{FileAccessMode, MmapFile};
+    use std::io::Write;
+    let values = ArrayD::from_shape_vec(vec![4, 4], (0..16).collect::<Vec<i32>>())?;
+    let mut backend = InMemoryBackend::new(vec![]);
+    let mut writer = OmFileWriter::new(&mut backend, 1024);
+    let mut array = writer.prepare_array::<i32>(
+        vec![4, 4],
+        vec![2, 2],
+        OmCompressionType::PforDelta2d,
+        1.0,
+        0.0,
+    )?;
+    array.write_data(values.view(), None, None)?;
+    let array = array.finalize();
+    let root = writer.write_array(array, "array", &[])?;
+    writer.write_trailer(root)?;
+    drop(writer);
+    let mut file = tempfile::tempfile()?;
+    file.write_all(backend.get_bytes(0, backend.count() as u64)?)?;
+    let map = MmapFile::new(file, FileAccessMode::ReadOnly)?;
+    let reader = OmFileReaderAsync::new(Arc::new(map)).await?;
+    let array = reader.expect_array_with_io_sizes(1, 0)?;
+    assert_eq!(
+        array.read::<i32>(&[1..3, 1..3]).await?.as_slice().unwrap(),
+        &[5, 6, 9, 10]
     );
     Ok(())
 }

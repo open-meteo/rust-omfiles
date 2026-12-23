@@ -59,3 +59,9 @@ pub enum OmFilesError {
     #[error("Generic error: {0}")]
     GenericError(String),
 }
+
+impl From<om_file_format_core::OmError_t> for OmFilesError {
+    fn from(error: om_file_format_core::OmError_t) -> Self {
+        Self::DecoderError(error.to_string())
+    }
+}

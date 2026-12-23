@@ -3,19 +3,20 @@
 use crate::OmOffsetSize;
 use crate::backends::mmapfile::{FileAccessMode, MmapFile};
 use crate::errors::OmFilesError;
-use crate::traits::OmFileArrayDataType;
 use crate::traits::{
-    OmArrayVariableImpl, OmFileReadableImpl, OmFileReaderBackend, OmFileVariable,
-    OmFileVariableImpl, OmScalarVariableImpl,
+    OmArrayVariableImpl, OmFileArrayDataType, OmFileReadableImpl, OmFileReaderBackend,
+    OmFileVariable, OmFileVariableImpl, OmScalarVariableImpl,
 };
-use crate::utils::reader_utils::process_trailer;
-use crate::variable::OmVariablePtr;
+use crate::utils::reader_utils::{checked_read_span, root_location};
+use crate::variable::Variable;
 use ndarray::ArrayD;
 use num_traits::Zero;
-use om_file_format_sys::{OmHeaderType_t, om_header_size, om_header_type, om_trailer_size};
+use om_file_format_core::{
+    array::{IoLimits, ReadPlan},
+    format::{LEGACY_HEADER_SIZE, TRAILER_SIZE, VariableView},
+};
 use std::fs::File;
 use std::ops::Range;
-use std::os::raw::c_void;
 use std::sync::Arc;
 
 /// Represents any variable in an OmFile.
@@ -24,112 +25,70 @@ use std::sync::Arc;
 /// Therefore, the traits [`OmArrayVariable`](crate::traits::OmArrayVariable), [`OmScalarVariable`](crate::traits::OmScalarVariable), and [`OmFileVariable`]
 /// need to be implemented and in scope.
 pub struct OmFileReader<Backend> {
-    /// The backend that provides data via the get_bytes method
-    backend: Arc<Backend>,
-    /// Direct access to the C variable pointer + safety anchor
-    variable: OmVariablePtr,
-    /// Metadata location, can be used to re-enter the file hierarchy via the backend
-    offset_size: OmOffsetSize,
+    variable: Variable<Backend>,
 }
 
 impl<Backend> OmFileReader<Backend> {
     /// Borrow the backend used to open this reader.
     pub fn backend(&self) -> &Backend {
-        &self.backend
+        &self.variable.backend
     }
 
     /// Consume the reader and recover its shared backend handle.
     pub fn into_backend(self) -> Arc<Backend> {
-        self.backend
+        self.variable.backend
     }
 }
 
 impl<Backend> OmFileVariableImpl for OmFileReader<Backend> {
-    fn variable(&self) -> &OmVariablePtr {
+    type Backend = Backend;
+
+    fn variable(&self) -> &Variable<Backend> {
         &self.variable
     }
-    fn offset_size(&self) -> &OmOffsetSize {
-        &self.offset_size
-    }
 }
 
-impl<Backend: OmFileReaderBackend> OmFileReadableImpl<Backend> for OmFileReader<Backend> {
-    fn new_from_offset(
-        &self,
-        offset_size: OmOffsetSize,
-    ) -> Result<OmFileReader<Backend>, OmFilesError> {
-        let variable = create_variable_from_offset(&self.backend, &offset_size)?;
-        Ok(Self {
-            backend: self.backend.clone(),
-            variable,
-            offset_size,
-        })
-    }
-}
+impl<Backend: OmFileReaderBackend> OmFileReadableImpl<Backend> for OmFileReader<Backend> {}
 
 impl<Backend: OmFileReaderBackend> OmFileReader<Backend> {
+    /// Open the V3 root or the header variable of a V1 or V2 file.
     pub fn new(backend: Arc<Backend>) -> Result<Self, OmFilesError> {
-        // Read v3 files first, if this fails try legacy format
-        let file_size = backend.count();
-        let trailer_size = unsafe { om_trailer_size() };
+        let offset = backend
+            .count()
+            .checked_sub(TRAILER_SIZE)
+            .ok_or(OmFilesError::FileTooSmall)? as u64;
+        let root = {
+            let bytes = backend.get_bytes(offset, TRAILER_SIZE as u64)?;
+            root_location(&bytes, offset)?
+        };
+        Self::from_location(backend, root)
+    }
 
-        if file_size >= trailer_size {
-            let trailer_data =
-                backend.get_bytes((file_size - trailer_size) as u64, trailer_size as u64)?;
-            match unsafe { process_trailer(&trailer_data) } {
-                Ok(offset_size) => {
-                    let variable = create_variable_from_offset(&backend, &offset_size)?;
-
-                    return Ok(Self {
-                        backend: backend.clone(),
-                        variable,
-                        offset_size,
-                    });
-                }
-                Err(OmFilesError::NotAnOmFile) => {
-                    // fall through to v2 format
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        // Fallback: Try v2 (legacy) format
-        let header_size = unsafe { om_header_size() };
-        if file_size < header_size {
-            return Err(OmFilesError::FileTooSmall);
-        }
-        let header_data = backend.get_bytes(0, header_size as u64)?;
-        let header_type = unsafe { om_header_type(header_data.as_ptr() as *const c_void) };
-        if header_type != OmHeaderType_t::OM_HEADER_LEGACY {
-            return Err(OmFilesError::NotAnOmFile);
-        }
-        let header_vec: Vec<u8> = header_data.to_vec();
-
-        Ok(Self {
-            backend: backend.clone(),
-            variable: OmVariablePtr::new(header_vec)?,
-            offset_size: OmOffsetSize {
-                offset: 0,
-                size: header_size as u64,
-            },
-        })
+    pub(crate) fn from_location(
+        backend: Arc<Backend>,
+        root: Option<OmOffsetSize>,
+    ) -> Result<Self, OmFilesError> {
+        let legacy = root.is_none();
+        let location = root.unwrap_or_else(|| OmOffsetSize::new(0, LEGACY_HEADER_SIZE as u64));
+        let bytes = backend.get_metadata(location.offset, location.size)?;
+        let variable = Variable::new(backend, bytes, location, legacy)?;
+        Ok(Self { variable })
     }
 
     pub fn expect_scalar<'a>(&'a self) -> Result<OmFileScalar<'a, Backend>, OmFilesError> {
         if !self.data_type().is_scalar() {
             return Err(OmFilesError::InvalidDataType);
         }
-        Ok(OmFileScalar::new(
-            &self.backend,
-            &self.variable,
-            &self.offset_size,
-        ))
+        Ok(OmFileScalar::new(&self.variable))
     }
 
     pub fn expect_array<'a>(&'a self) -> Result<OmFileArray<'a, Backend>, OmFilesError> {
-        self.expect_array_with_io_sizes(65536, 512)
+        let limits = IoLimits::default();
+        self.expect_array_with_io_sizes(limits.max, limits.merge)
     }
 
+    /// Set the request size and merge budgets in bytes for this array.
+    /// A single chunk and its index entries can exceed these budgets.
     pub fn expect_array_with_io_sizes<'a>(
         &'a self,
         io_size_max: u64,
@@ -139,108 +98,72 @@ impl<Backend: OmFileReaderBackend> OmFileReader<Backend> {
             return Err(OmFilesError::InvalidDataType);
         }
         Ok(OmFileArray {
-            backend: &self.backend,
             variable: &self.variable,
-            offset_size: &self.offset_size,
-            io_size_max,
-            io_size_merge,
+            view: self.variable.view()?,
+            limits: IoLimits {
+                max: io_size_max,
+                merge: io_size_merge,
+            },
         })
     }
 }
 
 /// Represents a scalar variable in an OmFile.
 pub struct OmFileScalar<'a, Backend> {
-    backend: &'a Arc<Backend>,
-    variable: &'a OmVariablePtr,
-    offset_size: &'a OmOffsetSize,
+    variable: &'a Variable<Backend>,
 }
 
 impl<'a, Backend> OmFileScalar<'a, Backend> {
-    pub(crate) fn new(
-        backend: &'a Arc<Backend>,
-        variable: &'a OmVariablePtr,
-        offset_size: &'a OmOffsetSize,
-    ) -> Self {
-        OmFileScalar {
-            backend,
-            variable,
-            offset_size,
-        }
+    pub(crate) fn new(variable: &'a Variable<Backend>) -> Self {
+        OmFileScalar { variable }
     }
 }
 
 impl<'a, Backend> OmFileVariableImpl for OmFileScalar<'a, Backend> {
-    fn variable(&self) -> &OmVariablePtr {
+    type Backend = Backend;
+
+    fn variable(&self) -> &Variable<Backend> {
         self.variable
-    }
-    fn offset_size(&self) -> &OmOffsetSize {
-        self.offset_size
     }
 }
 
 impl<'a, Backend> OmScalarVariableImpl for OmFileScalar<'a, Backend> {}
 
-impl<'a, Backend: OmFileReaderBackend> OmFileReadableImpl<Backend> for OmFileScalar<'a, Backend> {
-    fn new_from_offset(
-        &self,
-        offset_size: OmOffsetSize,
-    ) -> Result<OmFileReader<Backend>, OmFilesError> {
-        let variable = create_variable_from_offset(self.backend, &offset_size)?;
-        Ok(OmFileReader {
-            backend: self.backend.clone(),
-            variable,
-            offset_size,
-        })
-    }
-}
+impl<'a, Backend: OmFileReaderBackend> OmFileReadableImpl<Backend> for OmFileScalar<'a, Backend> {}
 
 /// Represents an array variable in an OmFile.
 pub struct OmFileArray<'a, Backend> {
-    /// The backend that provides data via the get_bytes method
-    backend: &'a Arc<Backend>,
     /// The variable containing metadata and access methods
-    variable: &'a OmVariablePtr,
-    offset_size: &'a OmOffsetSize,
+    variable: &'a Variable<Backend>,
+    view: VariableView<'a>,
 
-    io_size_max: u64,
-    io_size_merge: u64,
+    limits: IoLimits,
 }
 
 impl<'a, Backend> OmFileVariableImpl for OmFileArray<'a, Backend> {
-    fn variable(&self) -> &OmVariablePtr {
+    type Backend = Backend;
+
+    fn variable(&self) -> &Variable<Backend> {
         self.variable
     }
-    fn offset_size(&self) -> &OmOffsetSize {
-        self.offset_size
-    }
 }
 
-impl<'a, Backend: OmFileReaderBackend> OmFileReadableImpl<Backend> for OmFileArray<'a, Backend> {
-    fn new_from_offset(
-        &self,
-        offset_size: OmOffsetSize,
-    ) -> Result<OmFileReader<Backend>, OmFilesError> {
-        let variable = create_variable_from_offset(self.backend, &offset_size)?;
-        Ok(OmFileReader {
-            backend: self.backend.clone(),
-            variable,
-            offset_size,
-        })
-    }
-}
+impl<'a, Backend: OmFileReaderBackend> OmFileReadableImpl<Backend> for OmFileArray<'a, Backend> {}
 
 impl<'a, Backend> OmArrayVariableImpl for OmFileArray<'a, Backend> {
-    fn io_size_max(&self) -> u64 {
-        self.io_size_max
+    fn view(&self) -> &VariableView<'_> {
+        &self.view
     }
 
-    fn io_size_merge(&self) -> u64 {
-        self.io_size_merge
+    fn limits(&self) -> IoLimits {
+        self.limits
     }
 }
 
 impl<'a, Backend: OmFileReaderBackend> OmFileArray<'a, Backend> {
-    /// Read a variable as an array of a dynamic data type.
+    /// Read the selection into a contiguous destination at the given offsets.
+    /// The cube dimensions include padding. A later error can leave earlier
+    /// chunks in the output.
     pub fn read_into<T: OmFileArrayDataType>(
         &self,
         into: &mut ArrayD<T>,
@@ -248,26 +171,52 @@ impl<'a, Backend: OmFileReaderBackend> OmFileArray<'a, Backend> {
         into_cube_offset: &[u64],
         into_cube_dimension: &[u64],
     ) -> Result<(), OmFilesError> {
-        let decoder =
+        let plan =
             self.prepare_read_parameters::<T>(dim_read, into_cube_offset, into_cube_dimension)?;
+        self.execute(&plan, into)
+    }
 
-        let mut chunk_buffer = vec![0u8; decoder.buffer_size()];
-        decoder.decode(self.backend.as_ref(), into, chunk_buffer.as_mut_slice())?;
-
+    fn execute<T: OmFileArrayDataType>(
+        &self,
+        plan: &ReadPlan,
+        into: &mut ArrayD<T>,
+    ) -> Result<(), OmFilesError> {
+        let output = into
+            .as_slice_mut()
+            .ok_or(OmFilesError::ArrayNotContiguous)?;
+        plan.check_output(output)?;
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = self.variable.scratch.take(plan)?;
+        for index in plan.index_reads() {
+            let range = index.bytes();
+            let len = range.end - range.start;
+            let data = self.variable.backend.get_bytes(range.start, len)?;
+            for batch in index.batches(checked_read_span(&data, range.start, len)?)? {
+                let batch = batch?;
+                let range = batch.bytes();
+                let len = range.end - range.start;
+                let bytes = self.variable.backend.get_bytes(range.start, len)?;
+                batch.decode(
+                    checked_read_span(&bytes, range.start, len)?,
+                    output,
+                    &mut scratch,
+                )?;
+            }
+        }
+        self.variable.scratch.put(scratch);
         Ok(())
     }
 
+    /// Read one half-open range per dimension into a new row-major array.
     pub fn read<T: OmFileArrayDataType + Clone + Zero>(
         &self,
         dim_read: &[Range<u64>],
     ) -> Result<ArrayD<T>, OmFilesError> {
-        let out_dims: Vec<u64> = dim_read.iter().map(|r| r.end - r.start).collect();
-        let out_dims_usize = out_dims.iter().map(|&x| x as usize).collect::<Vec<_>>();
-
-        let mut out = ArrayD::<T>::zeros(out_dims_usize);
-
-        self.read_into::<T>(&mut out, dim_read, &vec![0; dim_read.len()], &out_dims)?;
-
+        let plan = self.contiguous_plan::<T>(dim_read)?;
+        let mut out = crate::utils::reader_utils::allocate_array(&plan)?;
+        self.execute(&plan, &mut out)?;
         Ok(out)
     }
 }
@@ -294,16 +243,6 @@ impl OmFileReader<MmapFile> {
     /// On other platforms, deletion is detected only if querying the open file
     /// returns a not-found error.
     pub fn was_deleted(&self) -> bool {
-        self.backend.was_deleted()
+        self.variable.backend.was_deleted()
     }
-}
-
-/// Utility function to create an `OmVariablePtr` from offset and size in the file.
-fn create_variable_from_offset<Backend: OmFileReaderBackend>(
-    backend: &Arc<Backend>,
-    offset_size: &OmOffsetSize,
-) -> Result<OmVariablePtr, OmFilesError> {
-    let var_data = backend.get_bytes(offset_size.offset, offset_size.size)?;
-    let var_vec: Vec<u8> = var_data.to_vec();
-    OmVariablePtr::new(var_vec)
 }

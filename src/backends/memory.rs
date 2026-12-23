@@ -2,7 +2,7 @@
 
 use crate::{
     errors::OmFilesError,
-    traits::{OmFileReaderBackend, OmFileWriterBackend},
+    traits::{MetadataBytes, OmFileReaderBackend, OmFileWriterBackend},
     utils::byte_range::checked_byte_range,
 };
 
@@ -32,7 +32,17 @@ impl OmFileWriterBackend for &mut InMemoryBackend {
     }
 }
 
+impl AsRef<[u8]> for InMemoryBackend {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 impl OmFileReaderBackend for InMemoryBackend {
+    fn get_metadata(&self, _: u64, _: u64) -> Result<MetadataBytes<Self>, OmFilesError> {
+        Ok(MetadataBytes::Shared(Self::as_ref))
+    }
+
     type Bytes<'a> = &'a [u8];
 
     fn count(&self) -> usize {

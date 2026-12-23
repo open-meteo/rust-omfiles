@@ -3,31 +3,20 @@ name = "omfiles"
 version = "0.1.0"
 description = "A Rust library for reading and writing Open-Meteo files"
 edition = "2024"
-license = "GPL-2.0-only"
+license = "MIT"
 readme = "README.md"
-
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# some optimizations for binary/library size in release builds
-# compare: https://github.com/johnthagen/min-sized-rust
-# [profile.release]
-# strip = true    # Automatically strip symbols from the binary.
-# opt-level = "s" # Optimize for size.
-# # lto = true      # Enable link-time optimization.
-# codegen-units = 1 # Number of codegen units to use.
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [dependencies]
 memmap2 = "0.9"
-om-file-format-sys = { git = "https://github.com/open-meteo/om-file-format", rev = "7d16d529f2a242c6452a93a2e9b3222be5d1a36c" }
+om-file-format-core = { git = "https://github.com/open-meteo/om-file-format-core-rs", rev = "2826c29bc37f2e010383d4b8e945fe1394f6bb47", default-features = false }
 ndarray = "0.17"
 num-traits = "0.2"
 thiserror = "2.0"
 async-lock = "3.4"
-async-executor = "1.13"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 criterion = "0.8"

@@ -1,25 +1,30 @@
 //! Writer-related structs for OmFile format.
 
-use crate::OmDataType;
-use crate::core::c_defaults::{c_error_string, create_uninit_encoder};
-use crate::core::compression::OmCompressionType;
-use crate::core::data_types::OmNone;
-use crate::errors::OmFilesError;
-use crate::traits::OmFileWriterBackend;
-use crate::traits::{OmFileArrayDataType, OmFileScalarDataType};
+use crate::traits::{OmFileArrayDataType, OmFileScalarDataType, OmFileWriterBackend};
+use crate::types::OmNone;
 use crate::utils::buffered_writer::OmBufferedWriter;
-use crate::variable::OmOffsetSize;
+use crate::{OmCompressionType, OmDataType, OmFilesError, OmOffsetSize};
 use ndarray::ArrayViewD;
-use om_file_format_sys::{
-    OmEncoder_t, OmError_t, om_encoder_chunk_buffer_size, om_encoder_compress_chunk,
-    om_encoder_compress_lut, om_encoder_compressed_chunk_buffer_size, om_encoder_count_chunks,
-    om_encoder_count_chunks_in_array, om_encoder_init, om_encoder_lut_buffer_size, om_header_write,
-    om_header_write_size, om_trailer_size, om_trailer_write, om_variable_write_numeric_array,
-    om_variable_write_numeric_array_size, om_variable_write_scalar, om_variable_write_scalar_size,
+use om_file_format_core::{
+    OmError_t,
+    array::{Scratch, WritePlan},
+    format::{V3_HEADER, Value, VariableRecord},
 };
-use std::borrow::BorrowMut;
 use std::marker::PhantomData;
-use std::os::raw::c_void;
+
+fn encoding_error(error: OmError_t) -> OmFilesError {
+    OmFilesError::FileWriterError {
+        errno: error as i32,
+        error: error.to_string(),
+    }
+}
+
+fn writer_error(message: &str) -> OmFilesError {
+    OmFilesError::FileWriterError {
+        errno: 0,
+        error: message.into(),
+    }
+}
 
 /// Writer for OmFile format.
 pub struct OmFileWriter<Backend: OmFileWriterBackend> {
@@ -28,22 +33,35 @@ pub struct OmFileWriter<Backend: OmFileWriterBackend> {
 
 impl<Backend: OmFileWriterBackend> OmFileWriter<Backend> {
     pub fn new(backend: Backend, initial_capacity: u64) -> Self {
-        Self {
-            buffer: OmBufferedWriter::new(backend, initial_capacity as usize),
-        }
+        Self::try_new(backend, initial_capacity).expect("Unable to allocate writer buffer")
+    }
+
+    pub fn try_new(backend: Backend, initial_capacity: u64) -> Result<Self, OmFilesError> {
+        let capacity = usize::try_from(initial_capacity)
+            .map_err(|_| writer_error("Writer capacity is not addressable"))?;
+        Ok(Self {
+            buffer: OmBufferedWriter::try_new(backend, capacity)?,
+        })
     }
 
     fn write_header_if_required(&mut self) -> Result<(), OmFilesError> {
         if self.buffer.total_bytes_written > 0 {
             return Ok(());
         }
-        let size = unsafe { om_header_write_size() };
-        self.buffer.reallocate(size as usize)?;
-        unsafe {
-            om_header_write(self.buffer.buffer_at_write_position().as_mut_ptr() as *mut c_void);
-        }
-        self.buffer.increment_write_position(size as usize);
-        Ok(())
+        self.buffer.append(&V3_HEADER)
+    }
+
+    fn write_record(&mut self, record: VariableRecord<'_>) -> Result<OmOffsetSize, OmFilesError> {
+        let size = record.encoded_len().map_err(encoding_error)?;
+        self.write_header_if_required()?;
+        self.buffer.align_to_8_bytes()?;
+        let offset = self.buffer.total_bytes_written as u64;
+        self.buffer.reallocate(size)?;
+        let written = record
+            .encode(self.buffer.buffer_at_write_position())
+            .map_err(encoding_error)?;
+        self.buffer.try_increment_write_position(written)?;
+        Ok(OmOffsetSize::new(offset, written as u64))
     }
 
     pub fn write_scalar<T: OmFileScalarDataType>(
@@ -52,50 +70,16 @@ impl<Backend: OmFileWriterBackend> OmFileWriter<Backend> {
         name: &str,
         children: &[OmOffsetSize],
     ) -> Result<OmOffsetSize, OmFilesError> {
-        self.write_header_if_required()?;
-
-        assert!(name.len() <= u16::MAX as usize);
-        assert!(children.len() <= u32::MAX as usize);
-
-        let type_scalar = T::DATA_TYPE_SCALAR.to_c();
-        let children_offsets: Vec<u64> = children.iter().map(|c| c.offset).collect();
-        let children_sizes: Vec<u64> = children.iter().map(|c| c.size).collect();
-        // Align to 8 bytes before writing
-        self.buffer.align_to_8_bytes()?;
-        let offset = self.buffer.total_bytes_written as u64;
-
-        let size = value.with_raw_bytes(|bytes| -> Result<usize, OmFilesError> {
-            let size = unsafe {
-                om_variable_write_scalar_size(
-                    name.len() as u16,
-                    children.len() as u32,
-                    type_scalar,
-                    bytes.len() as u64,
-                )
-            };
-
-            self.buffer.reallocate(size)?;
-
-            unsafe {
-                om_variable_write_scalar(
-                    self.buffer.buffer_at_write_position().as_mut_ptr() as *mut c_void,
-                    name.len() as u16,
-                    children.len() as u32,
-                    children_offsets.as_ptr(),
-                    children_sizes.as_ptr(),
-                    name.as_ptr() as *const ::std::os::raw::c_char,
-                    type_scalar,
-                    bytes.as_ptr() as *const c_void,
-                    bytes.len(),
-                )
-            };
-
-            self.buffer.increment_write_position(size);
-
-            Ok(size)
-        })?;
-
-        Ok(OmOffsetSize::new(offset, size as u64))
+        value.with_raw_bytes(|bytes| {
+            self.write_record(VariableRecord {
+                name: name.as_bytes(),
+                children,
+                value: Value::Scalar {
+                    data_type: T::DATA_TYPE_SCALAR.into(),
+                    bytes,
+                },
+            })
+        })
     }
 
     pub fn write_none(
@@ -103,8 +87,7 @@ impl<Backend: OmFileWriterBackend> OmFileWriter<Backend> {
         name: &str,
         children: &[OmOffsetSize],
     ) -> Result<OmOffsetSize, OmFilesError> {
-        // Use write_scalar with OmNone
-        self.write_scalar(OmNone::default(), name, children)
+        self.write_scalar(OmNone(), name, children)
     }
 
     pub fn prepare_array<'a, T: OmFileArrayDataType>(
@@ -115,19 +98,17 @@ impl<Backend: OmFileWriterBackend> OmFileWriter<Backend> {
         scale_factor: f32,
         add_offset: f32,
     ) -> Result<OmFileWriterArray<'a, T, Backend>, OmFilesError> {
-        let _ = &self.write_header_if_required()?;
+        self.write_header_if_required()?;
 
-        let array_writer = OmFileWriterArray::new(
+        OmFileWriterArray::new(
             dimensions,
             chunk_dimensions,
             compression,
             T::DATA_TYPE_ARRAY,
             scale_factor,
             add_offset,
-            self.buffer.borrow_mut(),
-        )?;
-
-        Ok(array_writer)
+            &mut self.buffer,
+        )
     }
 
     pub fn write_array(
@@ -136,65 +117,18 @@ impl<Backend: OmFileWriterBackend> OmFileWriter<Backend> {
         name: &str,
         children: &[OmOffsetSize],
     ) -> Result<OmOffsetSize, OmFilesError> {
-        self.write_header_if_required()?;
-
-        debug_assert!(name.len() <= u16::MAX as usize);
-        debug_assert_eq!(array.dimensions.len(), array.chunks.len());
-
-        let size = unsafe {
-            om_variable_write_numeric_array_size(
-                name.len() as u16,
-                children.len() as u32,
-                array.dimensions.len() as u64,
-            )
-        };
-        self.buffer.align_to_8_bytes()?;
-
-        let offset = self.buffer.total_bytes_written as u64;
-
-        self.buffer.reallocate(size)?;
-
-        let children_offsets: Vec<u64> = children.iter().map(|c| c.offset).collect();
-        let children_sizes: Vec<u64> = children.iter().map(|c| c.size).collect();
-        unsafe {
-            om_variable_write_numeric_array(
-                self.buffer.buffer_at_write_position().as_mut_ptr() as *mut c_void,
-                name.len() as u16,
-                children.len() as u32,
-                children_offsets.as_ptr(),
-                children_sizes.as_ptr(),
-                name.as_ptr() as *const ::std::os::raw::c_char,
-                array.data_type.to_c(),
-                array.compression.to_c(),
-                array.scale_factor,
-                array.add_offset,
-                array.dimensions.len() as u64,
-                array.dimensions.as_ptr(),
-                array.chunks.as_ptr(),
-                array.lut_size,
-                array.lut_offset,
-            )
-        };
-
-        self.buffer.increment_write_position(size);
-        Ok(OmOffsetSize::new(offset, size as u64))
+        self.write_record(VariableRecord {
+            name: name.as_bytes(),
+            children,
+            value: array.plan.metadata(array.lut),
+        })
     }
 
     pub fn write_trailer(&mut self, root_variable: OmOffsetSize) -> Result<(), OmFilesError> {
+        root_variable.end().map_err(encoding_error)?;
         self.write_header_if_required()?;
         self.buffer.align_to_8_bytes()?;
-
-        let size = unsafe { om_trailer_size() };
-        self.buffer.reallocate(size)?;
-        unsafe {
-            om_trailer_write(
-                self.buffer.buffer_at_write_position().as_mut_ptr() as *mut c_void,
-                root_variable.offset,
-                root_variable.size,
-            );
-        }
-        self.buffer.increment_write_position(size);
-
+        self.buffer.append(&root_variable.trailer())?;
         self.buffer.write_to_file()
     }
 }
@@ -207,16 +141,9 @@ impl<Backend: OmFileWriterBackend> OmFileWriter<Backend> {
 /// as root variable or as child variable of another variable.
 pub struct OmFileWriterArray<'a, OmType: OmFileArrayDataType, Backend: OmFileWriterBackend> {
     look_up_table: Vec<u64>,
-    encoder: OmEncoder_t,
-    chunk_index: u64,
-    scale_factor: f32,
-    add_offset: f32,
-    compression: OmCompressionType,
+    plan: WritePlan,
     data_type: PhantomData<OmType>,
-    dimensions: Vec<u64>,
-    chunks: Vec<u64>,
-    compressed_chunk_buffer_size: u64,
-    chunk_buffer: Vec<u8>,
+    chunk_buffer: Scratch,
     buffer: &'a mut OmBufferedWriter<Backend>,
 }
 
@@ -242,50 +169,35 @@ impl<'a, OmType: OmFileArrayDataType, Backend: OmFileWriterBackend>
             return Err(OmFilesError::DimensionMustBeLargerThan0);
         }
 
-        let chunks = chunk_dimensions;
-
-        let mut encoder = unsafe { create_uninit_encoder() };
-        let error = unsafe {
-            om_encoder_init(
-                &mut encoder,
-                scale_factor,
-                add_offset,
-                compression.to_c(),
-                data_type.to_c(),
-                dimensions.as_ptr(),
-                chunks.as_ptr(),
-                dimensions.len() as u64,
-            )
-        };
-        if error != OmError_t::ERROR_OK {
-            return Err(OmFilesError::FileWriterError {
-                errno: error as i32,
-                error: c_error_string(error),
-            });
-        }
-
-        let n_chunks = unsafe { om_encoder_count_chunks(&encoder) } as usize;
-        let compressed_chunk_buffer_size =
-            unsafe { om_encoder_compressed_chunk_buffer_size(&encoder) };
-        let chunk_buffer_size = unsafe { om_encoder_chunk_buffer_size(&encoder) } as usize;
-
-        let chunk_buffer = vec![0u8; chunk_buffer_size];
-        let look_up_table = vec![0u64; n_chunks + 1];
-
-        Ok(Self {
-            look_up_table,
-            encoder,
-            chunk_index: 0,
+        let plan = WritePlan::new::<OmType>(
+            dimensions,
+            chunk_dimensions,
+            compression.into(),
             scale_factor,
             add_offset,
-            compression,
+        )
+        .map_err(encoding_error)?;
+        let lut_count =
+            usize::try_from(plan.chunk_count() + 1).map_err(|_| writer_error("Too many chunks"))?;
+        let mut look_up_table = Vec::new();
+        look_up_table
+            .try_reserve_exact(lut_count)
+            .map_err(|_| writer_error("Unable to allocate LUT"))?;
+        look_up_table.push(buffer.total_bytes_written as u64);
+        let chunk_buffer = Scratch::new(plan.buffer_size()).map_err(encoding_error)?;
+        Ok(Self {
+            look_up_table,
+            plan,
             data_type: PhantomData,
-            dimensions,
-            chunks,
-            compressed_chunk_buffer_size,
             chunk_buffer,
             buffer,
         })
+    }
+
+    // The initial entry is the start of the payload. Each successful
+    // append records exactly one more end offset.
+    fn written_chunks(&self) -> u64 {
+        (self.look_up_table.len() - 1) as u64
     }
 
     /// Writes an ndarray to the file.
@@ -295,135 +207,94 @@ impl<'a, OmType: OmFileArrayDataType, Backend: OmFileWriterBackend>
         array_offset: Option<&[u64]>,
         array_count: Option<&[u64]>,
     ) -> Result<(), OmFilesError> {
-        let array_dimensions = array
-            .shape()
-            .iter()
-            .map(|&x| x as u64)
-            .collect::<Vec<u64>>();
+        let mut array_dimensions = Vec::new();
+        array_dimensions
+            .try_reserve_exact(array.ndim())
+            .map_err(|_| writer_error("Unable to allocate array shape"))?;
+        array_dimensions.extend(array.shape().iter().map(|&n| n as u64));
         let array = array.as_slice().ok_or(OmFilesError::ArrayNotContiguous)?;
-        self.write_data_flat(array, Some(&array_dimensions), array_offset, array_count)
+        self.write_data_flat(array, &array_dimensions, array_offset, array_count)
     }
 
     /// Compresses data and writes it to file.
     fn write_data_flat(
         &mut self,
         array: &[OmType],
-        array_dimensions: Option<&[u64]>,
+        cube: &[u64],
         array_offset: Option<&[u64]>,
         array_count: Option<&[u64]>,
     ) -> Result<(), OmFilesError> {
-        let array_dimensions = array_dimensions.unwrap_or(&self.dimensions);
-        let default_offset = vec![0; array_dimensions.len()];
-        let array_offset = array_offset.unwrap_or(default_offset.as_slice());
-        let array_count = array_count.unwrap_or(array_dimensions);
-
-        if array_count.len() != self.dimensions.len() {
-            return Err(OmFilesError::ChunkHasWrongNumberOfElements);
-        }
-        for (array_dim, max_dim) in array_count.iter().zip(self.dimensions.iter()) {
-            if array_dim > max_dim {
-                return Err(OmFilesError::ChunkHasWrongNumberOfElements);
-            }
-        }
-
-        let array_size: u64 = array_dimensions.iter().product::<u64>();
-        if array.len() as u64 != array_size {
-            return Err(OmFilesError::ChunkHasWrongNumberOfElements);
-        }
-        for (dim, (offset, count)) in array_dimensions
-            .iter()
-            .zip(array_offset.iter().zip(array_count.iter()))
+        let counts = array_count.unwrap_or(cube);
+        let rank = self.plan.dimensions().len();
+        if cube.len() != rank
+            || array_offset.is_some_and(|v| v.len() != rank)
+            || counts.len() != rank
         {
-            if offset + count > *dim {
-                return Err(OmFilesError::OffsetAndCountExceedDimension {
-                    offset: *offset,
-                    count: *count,
-                    dimension: *dim,
-                });
-            }
+            return Err(OmFilesError::MismatchingCubeDimensionLength);
         }
-
-        self.buffer
-            .reallocate(self.compressed_chunk_buffer_size as usize * 4)?;
-
-        let number_of_chunks_in_array =
-            unsafe { om_encoder_count_chunks_in_array(&self.encoder, array_count.as_ptr()) };
-
-        if self.chunk_index == 0 {
-            self.look_up_table[self.chunk_index as usize] = self.buffer.total_bytes_written as u64;
-        }
-
-        // This loop could be parallelized. However, the order of chunks must
-        // remain the same in the LUT and final output buffer.
-        // For multithreading, we would need multiple buffers that need to be
-        // copied into the final buffer in the correct order after compression.
-        for chunk_offset in 0..number_of_chunks_in_array {
-            self.buffer
-                .reallocate(self.compressed_chunk_buffer_size as usize)?;
-
-            let bytes_written = unsafe {
-                om_encoder_compress_chunk(
-                    &self.encoder,
-                    array.as_ptr() as *const c_void,
-                    array_dimensions.as_ptr(),
-                    array_offset.as_ptr(),
-                    array_count.as_ptr(),
-                    self.chunk_index,
-                    chunk_offset,
-                    self.buffer.buffer_at_write_position().as_mut_ptr(),
-                    self.chunk_buffer.as_mut_ptr(),
+        let batch = self
+            .plan
+            .batch(self.written_chunks(), array, cube, array_offset, counts)
+            .map_err(|error| {
+                match error {
+                    OmError_t::ERROR_INVALID_DIMENSIONS | OmError_t::ERROR_INVALID_READ_COUNT => {
+                        OmFilesError::ChunkHasWrongNumberOfElements
+                    }
+                    OmError_t::ERROR_INVALID_CUBE_OFFSET => {
+                        // Preserve the offending axis in the public error.
+                        for (i, &dimension) in cube.iter().enumerate() {
+                            let offset = array_offset.map_or(0, |v| v[i]);
+                            let count = counts[i];
+                            if offset > dimension || count > dimension - offset {
+                                return OmFilesError::OffsetAndCountExceedDimension {
+                                    offset,
+                                    count,
+                                    dimension,
+                                };
+                            }
+                        }
+                        encoding_error(error)
+                    }
+                    _ => encoding_error(error),
+                }
+            })?;
+        for local in 0..batch.chunk_count() {
+            self.buffer.reallocate(self.plan.compressed_capacity())?;
+            let written = batch
+                .encode(
+                    local,
+                    &mut self.chunk_buffer,
+                    self.buffer.buffer_at_write_position(),
                 )
-            };
-
-            self.buffer.increment_write_position(bytes_written as usize);
-
-            self.look_up_table[(self.chunk_index + 1) as usize] =
-                self.buffer.total_bytes_written as u64;
-            self.chunk_index += 1;
+                .map_err(encoding_error)?;
+            self.buffer.try_increment_write_position(written)?;
+            self.look_up_table
+                .push(self.buffer.total_bytes_written as u64);
         }
-
         Ok(())
     }
 
-    /// Compress the lookup table and write it to the output buffer.
-    fn write_lut(&mut self) -> u64 {
-        let buffer_size = unsafe {
-            om_encoder_lut_buffer_size(self.look_up_table.as_ptr(), self.look_up_table.len() as u64)
-        };
-
-        self.buffer
-            .reallocate(buffer_size as usize)
-            .expect("Failed to reallocate buffer");
-
-        let compressed_lut_size = unsafe {
-            om_encoder_compress_lut(
-                self.look_up_table.as_ptr(),
-                self.look_up_table.len() as u64,
-                self.buffer.buffer_at_write_position().as_mut_ptr(),
-                buffer_size,
-            )
-        };
-
-        self.buffer
-            .increment_write_position(compressed_lut_size as usize);
-        compressed_lut_size
+    /// Finalize using the original convenience API. Use `try_finalize` to handle
+    /// incomplete arrays, allocation failures and backend errors without panicking.
+    pub fn finalize(self) -> OmFileWriterArrayFinalized {
+        self.try_finalize().expect("Unable to finalize OM array")
     }
 
-    /// Finalize the array and return the finalized struct.
-    pub fn finalize(mut self) -> OmFileWriterArrayFinalized {
-        let lut_offset = self.buffer.total_bytes_written as u64;
-        let lut_size = self.write_lut();
-
-        OmFileWriterArrayFinalized {
-            scale_factor: self.scale_factor,
-            add_offset: self.add_offset,
-            compression: self.compression,
-            data_type: OmType::DATA_TYPE_ARRAY,
-            dimensions: self.dimensions.clone(),
-            chunks: self.chunks.clone(),
-            lut_size,
-            lut_offset,
+    pub fn try_finalize(self) -> Result<OmFileWriterArrayFinalized, OmFilesError> {
+        if self.written_chunks() != self.plan.chunk_count() {
+            return Err(writer_error("Cannot finalize an incomplete array"));
         }
+        let offset = self.buffer.total_bytes_written as u64;
+        let table = self.plan.lut(&self.look_up_table).map_err(encoding_error)?;
+        self.buffer.reallocate(table.encoded_len())?;
+        let len = table
+            .encode(self.buffer.buffer_at_write_position())
+            .map_err(encoding_error)?;
+        self.buffer.try_increment_write_position(len)?;
+        Ok(OmFileWriterArrayFinalized {
+            plan: self.plan,
+            lut: OmOffsetSize::new(offset, len as u64),
+        })
     }
 }
 
@@ -432,24 +303,13 @@ impl<'a, OmType: OmFileArrayDataType, Backend: OmFileWriterBackend>
 /// The [`OmFileWriterArrayFinalized`] struct contains information about the array variable,
 /// by which it can later be identified in the file.
 pub struct OmFileWriterArrayFinalized {
-    scale_factor: f32,
-    add_offset: f32,
-    compression: OmCompressionType,
-    data_type: OmDataType,
-    dimensions: Vec<u64>,
-    chunks: Vec<u64>,
-    lut_size: u64,
-    lut_offset: u64,
+    plan: WritePlan,
+    lut: OmOffsetSize,
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{ptr, slice, sync::Arc};
-
-    use om_file_format_sys::{
-        om_variable_get_children_count, om_variable_get_scalar, om_variable_get_type,
-        om_variable_init,
-    };
+    use std::sync::Arc;
 
     use crate::{
         backends::memory::InMemoryBackend,
@@ -460,189 +320,103 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_variable() {
-        let name = "name";
-
-        // Calculate size needed for scalar variable
-        let size_scalar = unsafe {
-            om_variable_write_scalar_size(name.len() as u16, 0, OmDataType::Int8.to_c(), 0)
-        };
-
-        assert_eq!(size_scalar, 13);
-
-        // Create buffer for the variable
-        let mut data = vec![255u8; size_scalar];
-        let value: u8 = 177;
-
-        // Write the scalar variable
-        unsafe {
-            om_variable_write_scalar(
-                data.as_mut_ptr() as *mut std::os::raw::c_void,
-                name.len() as u16,
-                0,
-                ptr::null(),
-                ptr::null(),
-                name.as_ptr() as *const ::std::os::raw::c_char,
-                OmDataType::Int8.to_c(),
-                &value as *const u8 as *const std::os::raw::c_void,
-                0,
-            );
-        }
-
-        assert_eq!(data, [1, 4, 4, 0, 0, 0, 0, 0, 177, 110, 97, 109, 101]);
-
-        // Initialize a variable from the data
-        let om_variable = unsafe { om_variable_init(data.as_ptr() as *const c_void) };
-
-        // Verify the variable type and children count
-        unsafe {
-            assert_eq!(om_variable_get_type(om_variable), OmDataType::Int8.to_c());
-            assert_eq!(om_variable_get_children_count(om_variable), 0);
-        }
-
-        // Get the scalar value
-        let mut ptr: *mut std::os::raw::c_void = ptr::null_mut();
-        let mut size: u64 = 0;
-
-        let error = unsafe { om_variable_get_scalar(om_variable, &mut ptr, &mut size) };
-
-        // Verify successful retrieval and the value
-        assert_eq!(error, OmError_t::ERROR_OK);
-        assert!(!ptr.is_null());
-
-        let result_value = unsafe { *(ptr as *const u8) };
-        assert_eq!(result_value, value);
-    }
-
-    #[test]
-    fn test_variable_string() {
-        let name = "name";
-        let value = "Hello, World!";
-
-        // Calculate size for string scalar
-        let size_scalar = unsafe {
-            om_variable_write_scalar_size(
-                name.len() as u16,
-                0,
-                OmDataType::String.to_c(),
-                value.len() as u64,
+    fn rejects_invalid_write_shapes_before_touching_chunks() {
+        let mut backend = InMemoryBackend::new(Vec::new());
+        let mut file = OmFileWriter::try_new(&mut backend, 0).unwrap();
+        assert!(
+            file.prepare_array::<f32>(
+                vec![u64::MAX, 2],
+                vec![1, 1],
+                OmCompressionType::PforDelta2dInt16,
+                1.0,
+                0.0
             )
-        };
-
-        assert_eq!(size_scalar, 33);
-
-        // Create buffer for the variable
-        let mut data = vec![255u8; size_scalar];
-
-        // Write the string scalar
-        unsafe {
-            om_variable_write_scalar(
-                data.as_mut_ptr() as *mut std::os::raw::c_void,
-                name.len() as u16,
-                0,
-                ptr::null(),
-                ptr::null(),
-                name.as_ptr() as *const ::std::os::raw::c_char,
-                OmDataType::String.to_c(),
-                value.as_ptr() as *const std::os::raw::c_void,
-                value.len(),
-            );
-        }
-
-        // Verify the written data
-        let expected = [
-            11, // OmDataType_t: 11 = DATA_TYPE_STRING
-            4,  // OmCompression_t: 4 = COMPRESSION_NONE
-            4, 0, // Size of name
-            0, 0, 0, 0, // Children count
-            13, 0, 0, 0, 0, 0, 0, 0, // stringSize
-            72, 101, 108, 108, 111, 44, 32, 87, 111, 114, 108, 100, 33, // "Hello, World!"
-            110, 97, 109, 101, // "name"
-        ];
-
-        assert_eq!(data, expected);
-
-        // Initialize a variable from the data
-        let om_variable = unsafe { om_variable_init(data.as_ptr() as *const c_void) };
-
-        // Verify the variable type and children count
-        unsafe {
-            assert_eq!(om_variable_get_type(om_variable), OmDataType::String.to_c());
-            assert_eq!(om_variable_get_children_count(om_variable), 0);
-        }
-
-        // Get the scalar value
-        let mut ptr: *mut std::os::raw::c_void = ptr::null_mut();
-        let mut size: u64 = 0;
-
-        let error = unsafe { om_variable_get_scalar(om_variable, &mut ptr, &mut size) };
-
-        // Verify successful retrieval and the value
-        assert_eq!(error, OmError_t::ERROR_OK);
-        assert!(!ptr.is_null());
-
-        // Convert the raw bytes back to a string
-        let string_bytes = unsafe { slice::from_raw_parts(ptr as *const u8, size as usize) };
-        let result_string = std::str::from_utf8(string_bytes).unwrap();
-
-        assert_eq!(result_string, value);
+            .is_err()
+        );
+        let mut array = file
+            .prepare_array::<f32>(
+                vec![4, 4],
+                vec![2, 2],
+                OmCompressionType::PforDelta2dInt16,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        let data = [1.0f32; 4];
+        assert!(
+            array
+                .write_data_flat(&data, &[2, 2], Some(&[0]), None)
+                .is_err()
+        );
+        assert!(
+            array
+                .write_data_flat(&data, &[4], None, Some(&[2, 2]))
+                .is_err()
+        );
+        assert!(
+            array
+                .write_data_flat(&data, &[2, 2], Some(&[u64::MAX, 0]), Some(&[2, 2]))
+                .is_err()
+        );
+        assert!(array.write_data_flat(&[1.0], &[1, 1], None, None).is_err());
+        assert_eq!(array.written_chunks(), 0);
+        assert!(array.try_finalize().is_err());
     }
 
     #[test]
-    fn test_variable_none() {
-        let name = "name";
+    fn completed_array_rejects_further_chunks_and_finalizes_fallibly() {
+        let mut backend = InMemoryBackend::new(Vec::new());
+        let mut file = OmFileWriter::try_new(&mut backend, 1).unwrap();
+        let mut array = file
+            .prepare_array::<f32>(
+                vec![2, 2],
+                vec![2, 2],
+                OmCompressionType::PforDelta2dInt16,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        assert_eq!(array.chunk_buffer.as_mut_slice().len(), 8);
+        let data = [1.0f32, 2.0, 3.0, 4.0];
+        array.write_data_flat(&data, &[2, 2], None, None).unwrap();
+        assert!(array.write_data_flat(&data, &[2, 2], None, None).is_err());
+        let variable = array.try_finalize().unwrap();
+        assert!(variable.lut.size > 0);
+        let root = file.write_array(variable, "values", &[]).unwrap();
+        file.write_trailer(root).unwrap();
+    }
 
-        // Calculate size for None type scalar
-        let size_scalar = unsafe {
-            om_variable_write_scalar_size(name.len() as u16, 0, OmDataType::None.to_c(), 0)
-        };
-
-        assert_eq!(size_scalar, 12); // 8 (header) + 4 (name length) + 0 (no value)
-
-        // Create buffer for the variable
-        let mut data = vec![255u8; size_scalar];
-
-        // Write the non-existing value -> This is essentially creating a Group
-        unsafe {
-            om_variable_write_scalar(
-                data.as_mut_ptr() as *mut std::os::raw::c_void,
-                name.len() as u16,
-                0,
-                ptr::null(),
-                ptr::null(),
-                name.as_ptr() as *const ::std::os::raw::c_char,
-                OmDataType::None.to_c(),
-                ptr::null(),
-                0,
-            );
-        }
-
-        // Verify the written data
-        assert_eq!(data, [0, 4, 4, 0, 0, 0, 0, 0, 110, 97, 109, 101]);
-
-        // Initialize a variable from the data
-        let om_variable = unsafe { om_variable_init(data.as_ptr() as *const c_void) };
-
-        // Verify the variable type and children count
-        unsafe {
-            assert_eq!(om_variable_get_type(om_variable), OmDataType::None.to_c());
-            assert_eq!(om_variable_get_children_count(om_variable), 0);
-        }
-
-        // Try to get scalar value from None type (should fail)
-        let mut ptr: *mut std::os::raw::c_void = ptr::null_mut();
-        let mut size: u64 = 0;
-
-        let error = unsafe { om_variable_get_scalar(om_variable, &mut ptr, &mut size) };
-
-        // Verify that retrieval fails with the expected error
-        assert_eq!(error, OmError_t::ERROR_INVALID_DATA_TYPE);
+    #[test]
+    fn scalar_bytes_roundtrip_at_tiny_capacity() {
+        let mut backend = InMemoryBackend::new(Vec::new());
+        let mut writer = OmFileWriter::new(&mut backend, 1);
+        let number = writer.write_scalar(-27i8, "value", &[]).unwrap();
+        let text = writer
+            .write_scalar("µm / 秒".to_string(), "name", &[number])
+            .unwrap();
+        writer.write_trailer(text).unwrap();
+        let read = OmFileReader::new(Arc::new(backend)).unwrap();
+        assert_eq!(read.name(), "name");
+        assert_eq!(
+            read.expect_scalar()
+                .unwrap()
+                .read_scalar::<String>()
+                .as_deref(),
+            Some("µm / 秒")
+        );
+        let child = read.get_child_by_index(0).unwrap();
+        assert_eq!(child.name(), "value");
+        assert_eq!(
+            child.expect_scalar().unwrap().read_scalar::<i8>(),
+            Some(-27)
+        );
+        assert!(child.expect_scalar().unwrap().read_scalar::<u8>().is_none());
     }
 
     #[test]
     fn test_none_variable_as_group() -> Result<(), Box<dyn std::error::Error>> {
         let mut in_memory_backend = InMemoryBackend::new(vec![]);
-        let mut file_writer = OmFileWriter::new(in_memory_backend.borrow_mut(), 8);
+        let mut file_writer = OmFileWriter::new(&mut in_memory_backend, 8);
 
         // Write a regular variable
         let int_var = file_writer.write_scalar(42i32, "attribute", &[])?;
