@@ -479,8 +479,8 @@ dependencies = [
 
 [[package]]
 name = "om-file-format-core"
-version = "0.1.0-alpha.1"
-source = "git+https://github.com/open-meteo/om-file-format-core-rs?rev=2826c29bc37f2e010383d4b8e945fe1394f6bb47#2826c29bc37f2e010383d4b8e945fe1394f6bb47"
+version = "0.1.0-alpha.2"
+source = "git+https://github.com/open-meteo/om-file-format-core-rs?rev=61568ae61f20d463196b4934c46b8a070a116c79#61568ae61f20d463196b4934c46b8a070a116c79"
 
 [[package]]
 name = "omfiles"
